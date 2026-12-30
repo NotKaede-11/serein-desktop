@@ -1,3 +1,5 @@
+import {SnippetSettings} from "./SnippetSettings";
+import type {Snippets} from "./snippets";
 import {
   AlertTriangle, Check, Compass, Info, Maximize2, Minimize2, Monitor, Paintbrush, Paperclip,
   Pencil, RefreshCw, Search, ShieldCheck, SlidersHorizontal, TextCursorInput, Trash2, X,
@@ -74,6 +76,7 @@ const settingsSearchIndex: ReadonlyArray<{ category: SettingsCategory; id: strin
   { category: "recovery", id: "setting-trash-cleanup", label: "Trash cleanup", terms: "retention delete" },
   { category: "shortcuts", id: "shortcuts-heading", label: "Keyboard shortcuts", terms: "hotkeys commands bindings" },
   { category: "advanced", id: "setting-safe-mode", label: "Safe mode", terms: "disable custom css recovery" },
+  {category:"appearance",id:"snippet-settings",label:"CSS snippets",terms:"create edit files appearance customize"},
   { category: "advanced", id: "setting-local-css-snippet", label: "Local CSS snippet", terms: "custom style theme" },
   { category: "advanced", id: "setting-settings-json", label: "Settings JSON", terms: "import export backup portable" },
   { category: "about", id: "about-serein-heading", label: "About Serein", terms: "pronunciation version local first privacy offline" },
@@ -168,6 +171,7 @@ function SettingsSection(props: { title: string; description?: string; children:
 }
 
 export function SettingsDialog(props: {
+  snippets:Snippets;
   activePresetId: string; attachmentSettings: AttachmentSettings;
   applicationSettings: ApplicationSettings;
   attachments: AttachmentInventoryEntry[]; attachmentIssues: AttachmentIssue[];
@@ -410,7 +414,7 @@ export function SettingsDialog(props: {
           <SettingsSection id="appearance-heading" title="Theme & color" description="Theme changes apply immediately without restarting Serein.">
             <SelectSetting label="Theme" description="Follow Windows or choose a fixed theme." value={props.applicationSettings.appearance.theme}
               onChange={(value) => props.onApplicationSettingsChange({ ...props.applicationSettings, appearance: { ...props.applicationSettings.appearance, theme: value as ApplicationSettings["appearance"]["theme"] } })}>
-              <option value="system">System</option><option value="dark">Dark</option><option value="light">Light</option>
+              <option value="system">System</option><option value="dark">Charcoal</option><option value="light">Light</option><option value="pine">Pine</option><option value="ink">Midnight</option><option value="paper">Paper</option>
             </SelectSetting>
             <div className="settings-row" id="setting-accent-color"><span className="settings-row-copy"><strong>Accent color</strong><small>Used for selection, focus, and active states.</small></span>
               <span className="accent-choice-list">{accentChoices.map((color) => <button aria-label={`Use ${color} accent`} aria-pressed={props.applicationSettings.appearance.accentColor === color}
@@ -441,7 +445,19 @@ export function SettingsDialog(props: {
             <NumberSetting label="Icon size" min={14} max={28} step={1} unit="px" value={props.applicationSettings.appearance.iconSize} onChange={(value) => props.onApplicationSettingsChange({ ...props.applicationSettings, appearance: { ...props.applicationSettings.appearance, iconSize: value } })} />
             <NumberSetting label="Editor content width" min={480} max={1200} step={20} unit="px" value={props.applicationSettings.appearance.editorContentWidth} onChange={(value) => props.onApplicationSettingsChange({ ...props.applicationSettings, appearance: { ...props.applicationSettings.appearance, editorContentWidth: value } })} />
           </SettingsSection>
+          <SettingsSection title="Panels and layouts">
+            {(["explorer","recentNotes","noteList","context"] as const).map(id=><ToggleSetting key={id} label={{explorer:"Explorer",recentNotes:"Recent notes",noteList:"Note list",context:"Note details"}[id]} checked={props.layoutPanels[id].visible} onChange={visible=>props.onPanelChange(id,{visible})}/>)}
+            <ToggleSetting label="Ribbon" description="Ctrl+, opens Settings when the ribbon is hidden." checked={!props.applicationSettings.navigation.hiddenRibbonItems.includes("ribbon")} onChange={show=>{const nav=props.applicationSettings.navigation;props.onApplicationSettingsChange({...props.applicationSettings,navigation:{...nav,hiddenRibbonItems:show?nav.hiddenRibbonItems.filter(v=>v!=="ribbon"):[...nav.hiddenRibbonItems,"ribbon"]}})}}/>
+            <button className="settings-apply" onClick={()=>setCategory("workspace")}>Manage saved layouts</button>
+          </SettingsSection>
+          <SettingsSection title="CSS snippets" id="snippet-settings" description="Edit local styles or add a .css file. Changes apply live.">
+            <SnippetSettings files={props.snippets} value={props.applicationSettings.advanced} change={advanced=>props.onApplicationSettingsChange({...props.applicationSettings,advanced})}/>
+          </SettingsSection>
         </div> : category === "editor" ? <div className="settings-content">
+          <SettingsSection title="Daily notes">
+            <label className="settings-row">Daily folder<input aria-label="Daily folder" value={props.applicationSettings.advanced.dailyFolder} onChange={e=>props.onApplicationSettingsChange({...props.applicationSettings,advanced:{...props.applicationSettings.advanced,dailyFolder:e.target.value}})}/></label>
+            <label className="settings-row settings-row-stacked">Daily template · use {"{{date}}"} for the date<textarea rows={4} value={props.applicationSettings.advanced.dailyTemplate} onChange={e=>props.onApplicationSettingsChange({...props.applicationSettings,advanced:{...props.applicationSettings.advanced,dailyTemplate:e.target.value}})}/></label>
+          </SettingsSection>
           <SettingsSection id="autosave-heading" title="Saving" description="Autosave waits briefly after typing. Ctrl+S always saves immediately.">
             <SelectSetting label="Autosave delay" description="Shorter delays save sooner; every save remains atomic." value={props.debounceMs} onChange={(value) => props.onDebounceChange(Number(value))}>
               <option value={500}>0.5 seconds</option><option value={750}>0.75 seconds</option><option value={1000}>1 second</option><option value={1500}>1.5 seconds</option>
@@ -479,7 +495,7 @@ export function SettingsDialog(props: {
             </SelectSetting>
           </SettingsSection>
           <SettingsSection id="ribbon-items-heading" title="Ribbon items" description="Show or hide workspace destinations without deleting their commands.">
-            {["files", "search", "trash", "tasks", "calendar", "graph"].map((item) => {
+            {["files", "search", "trash", "backlinks","tasks", "calendar", "graph"].map((item) => {
               const hidden = props.applicationSettings.navigation.hiddenRibbonItems.includes(item);
               return <ToggleSetting key={item} label={item[0].toUpperCase() + item.slice(1)} checked={!hidden} onChange={(checked) => {
                 const nextHidden = checked ? props.applicationSettings.navigation.hiddenRibbonItems.filter((candidate) => candidate !== item) : [...props.applicationSettings.navigation.hiddenRibbonItems, item];

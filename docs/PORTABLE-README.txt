@@ -6,13 +6,9 @@ Run Serein.exe directly. Formal installation is not required.
 Serein never stores application preferences beside this executable. Preferences
 use the current Windows user's application-data directory under the permanent
 io.serein.desktop identity, so the portable executable remains safe in a
-read-only folder. Vault-local indexes, recovery history, and Trash stay inside
-the selected synthetic/test vault under .serein/. They are never stored in the
-portable application folder.
+read-only folder. Select Open folder and choose Local AppData to keep metadata outside
+the vault, or allow .serein in the selected folder. History and Trash are
+recovery data. Keep them when clearing disposable indexes.
 
-The installed and portable builds use the same vault format and safe-write rules.
-Do not open the same vault concurrently from two Serein processes.
-
-This Phase 1 test build intentionally accepts generated synthetic vaults only.
-Arbitrary personal folders remain unavailable until copied-vault acceptance is
-approved.
+Use an isolated copy first. Keep your own backup and avoid editing the same
+folder from two Serein windows. Ctrl+Alt+Shift+S disables all CSS snippets.

@@ -13,6 +13,7 @@ src-tauri/target/
 src-tauri/gen/
 artifacts/
 *.exe
+*.zip
 *.msi
 *.msix
 *.appx
@@ -42,6 +43,10 @@ Desktop.ini
 /docs/release/phase1-packaging-report.md
 
 # Logs, diagnostics, and temporary test output
+/HANDOFF.md
+/serein-test-*/
+/serein-crlf-*/
+/serein-synthetic-vaults/
 *.log
 logs/
 tmp/

@@ -1,7 +1,10 @@
+mod access;
 pub mod attachments;
+pub mod knowledge;
 pub mod preferences;
 pub mod recovery;
 pub mod search;
+mod snippets;
 pub mod vault;
 pub mod watch;
 
@@ -21,7 +24,7 @@ use search::{IndexStatus, IndexSummary, SearchIndex, SearchResult};
 use tauri::{Emitter, Manager};
 use vault::{
     create_synthetic_vault, revision_for_content, FolderEntry, NoteDocument, NoteEntry,
-    PreservedSaveOutcome, SaveOutcome, TrashRecord, VaultEngine, VaultSnapshot, INTERNAL_DIR,
+    PreservedSaveOutcome, SaveOutcome, TrashRecord, VaultSnapshot,
 };
 use watch::{VaultWatcher, WriteJournal};
 
@@ -66,52 +69,44 @@ fn save_application_settings(
 
 #[tauri::command]
 fn load_vault_workspace_session(root: String) -> Result<JsonLoad, String> {
-    let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
-    JsonStore::new(
-        vault
-            .root()
-            .join(INTERNAL_DIR)
-            .join("workspace-session.json"),
-    )
-    .load()
+    let vault = access::current(root).map_err(|error| error.to_string())?;
+    JsonStore::new(vault.data().join("workspace-session.json")).load()
 }
 
 #[tauri::command]
 fn save_vault_workspace_session(root: String, value: serde_json::Value) -> Result<(), String> {
-    let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
-    JsonStore::new(
-        vault
-            .root()
-            .join(INTERNAL_DIR)
-            .join("workspace-session.json"),
-    )
-    .save(&value)
+    let vault = access::current(root).map_err(|error| error.to_string())?;
+    JsonStore::new(vault.data().join("workspace-session.json")).save(&value)
 }
 
 #[tauri::command]
 fn create_test_vault() -> Result<VaultSnapshot, String> {
-    create_synthetic_vault()
-        .and_then(|vault| vault.snapshot())
-        .map_err(|error| error.to_string())
+    let vault = create_synthetic_vault().map_err(|e| e.to_string())?;
+    access::activate(vault.clone())?;
+    vault.snapshot().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn open_test_vault(root: String) -> Result<VaultSnapshot, String> {
-    VaultEngine::open(root)
-        .and_then(|vault| vault.snapshot())
-        .map_err(|error| error.to_string())
+async fn open_test_vault(app: tauri::AppHandle, root: String) -> Result<VaultSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        access::restore(&app, &root)?
+            .snapshot()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 fn list_vault_notes(root: String) -> Result<Vec<NoteEntry>, String> {
-    VaultEngine::open(root)
+    access::current(root)
         .and_then(|vault| vault.list_notes())
         .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 fn read_vault_note(root: String, relative_path: String) -> Result<NoteDocument, String> {
-    VaultEngine::open(root)
+    access::current(root)
         .and_then(|vault| vault.read_note(&relative_path))
         .map_err(|error| error.to_string())
 }
@@ -124,11 +119,10 @@ fn save_vault_note(
     content: String,
     expected_revision: String,
 ) -> Result<SaveOutcome, String> {
-    let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+    let vault = access::current(root).map_err(|error| error.to_string())?;
     let note_path = vault
-        .root()
-        .join(&relative_path)
-        .canonicalize()
+        .resolve_existing_entry(&relative_path)
+        .map(|(path, _)| path)
         .map_err(|error| error.to_string())?;
     state
         .journal
@@ -150,11 +144,10 @@ fn preserve_and_save_vault_note(
     content: String,
     expected_disk_revision: String,
 ) -> Result<PreservedSaveOutcome, String> {
-    let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+    let vault = access::current(root).map_err(|error| error.to_string())?;
     let note_path = vault
-        .root()
-        .join(&relative_path)
-        .canonicalize()
+        .resolve_existing_entry(&relative_path)
+        .map(|(path, _)| path)
         .map_err(|error| error.to_string())?;
     state
         .journal
@@ -176,7 +169,7 @@ fn save_vault_note_copy(
     relative_path: String,
     content: String,
 ) -> Result<NoteDocument, String> {
-    VaultEngine::open(root)
+    access::current(root)
         .and_then(|vault| vault.save_conflict_copy(&relative_path, &content))
         .map_err(|error| error.to_string())
 }
@@ -188,7 +181,7 @@ fn create_vault_note(
     relative_path: String,
     content: String,
 ) -> Result<NoteDocument, String> {
-    let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+    let vault = access::current(root).map_err(|error| error.to_string())?;
     state.journal.record_any(vault.root().join(&relative_path));
     vault
         .create_note(&relative_path, &content)
@@ -201,7 +194,7 @@ fn create_vault_folder(
     root: String,
     relative_path: String,
 ) -> Result<FolderEntry, String> {
-    let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+    let vault = access::current(root).map_err(|error| error.to_string())?;
     state.journal.record_any(vault.root().join(&relative_path));
     vault
         .create_folder(&relative_path)
@@ -215,7 +208,7 @@ fn move_vault_entry(
     from: String,
     to: String,
 ) -> Result<(), String> {
-    let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+    let vault = access::current(root).map_err(|error| error.to_string())?;
     state.journal.record_any(vault.root().join(&from));
     state.journal.record_any(vault.root().join(&to));
     vault
@@ -229,7 +222,7 @@ fn trash_vault_entry(
     root: String,
     relative_path: String,
 ) -> Result<TrashItem, String> {
-    let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+    let vault = access::current(root).map_err(|error| error.to_string())?;
     state.journal.record_any(vault.root().join(&relative_path));
     RecoveryStore::open(vault)
         .and_then(|store| store.trash_entry(&relative_path))
@@ -239,7 +232,7 @@ fn trash_vault_entry(
 #[tauri::command]
 async fn get_recovery_settings(root: String) -> Result<RecoverySettings, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         RecoveryStore::open(vault)
             .and_then(|store| store.settings())
             .map_err(|error| error.to_string())
@@ -254,7 +247,7 @@ async fn set_recovery_settings(
     settings: RecoverySettings,
 ) -> Result<RecoverySettings, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         RecoveryStore::open(vault)
             .and_then(|store| store.update_settings(settings))
             .map_err(|error| error.to_string())
@@ -269,7 +262,7 @@ async fn list_note_versions(
     relative_path: String,
 ) -> Result<Vec<VersionSnapshot>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         RecoveryStore::open(vault)
             .and_then(|store| store.list_versions(&relative_path))
             .map_err(|error| error.to_string())
@@ -281,7 +274,7 @@ async fn list_note_versions(
 #[tauri::command]
 async fn preview_note_version(root: String, id: String) -> Result<VersionPreview, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         RecoveryStore::open(vault)
             .and_then(|store| store.preview_version(&id))
             .map_err(|error| error.to_string())
@@ -293,7 +286,7 @@ async fn preview_note_version(root: String, id: String) -> Result<VersionPreview
 #[tauri::command]
 async fn compare_note_version(root: String, id: String) -> Result<VersionComparison, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         RecoveryStore::open(vault)
             .and_then(|store| store.compare_version(&id))
             .map_err(|error| error.to_string())
@@ -311,7 +304,7 @@ async fn restore_note_version(
 ) -> Result<VersionRestore, String> {
     let journal = state.journal.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         let store = RecoveryStore::open(vault).map_err(|error| error.to_string())?;
         let restored = store
             .restore_version(&id, mode)
@@ -326,7 +319,7 @@ async fn restore_note_version(
 #[tauri::command]
 async fn list_recovery_trash(root: String) -> Result<Vec<TrashItem>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         RecoveryStore::open(vault)
             .and_then(|store| store.list_trash())
             .map_err(|error| error.to_string())
@@ -344,7 +337,7 @@ async fn restore_recovery_trash(
 ) -> Result<Vec<TrashRestoreResult>, String> {
     let journal = state.journal.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         let store = RecoveryStore::open(vault).map_err(|error| error.to_string())?;
         let restored = store
             .restore_trash(&ids, policy)
@@ -361,7 +354,7 @@ async fn restore_recovery_trash(
 #[tauri::command]
 async fn delete_recovery_trash(root: String, ids: Vec<String>) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         RecoveryStore::open(vault)
             .and_then(|store| store.delete_permanently(&ids))
             .map_err(|error| error.to_string())
@@ -373,7 +366,7 @@ async fn delete_recovery_trash(root: String, ids: Vec<String>) -> Result<usize, 
 #[tauri::command]
 async fn empty_recovery_trash(root: String) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         RecoveryStore::open(vault)
             .and_then(|store| store.empty_trash())
             .map_err(|error| error.to_string())
@@ -385,7 +378,7 @@ async fn empty_recovery_trash(root: String) -> Result<usize, String> {
 #[tauri::command]
 async fn cleanup_recovery(root: String) -> Result<CleanupSummary, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         RecoveryStore::open(vault)
             .and_then(|store| store.cleanup())
             .map_err(|error| error.to_string())
@@ -400,7 +393,7 @@ fn restore_vault_entry(
     root: String,
     record: TrashRecord,
 ) -> Result<(), String> {
-    let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+    let vault = access::current(root).map_err(|error| error.to_string())?;
     state
         .journal
         .record_any(vault.root().join(&record.original_path));
@@ -412,7 +405,7 @@ fn restore_vault_entry(
 #[tauri::command]
 async fn get_attachment_settings(root: String) -> Result<AttachmentSettings, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         AttachmentStore::open(vault)
             .and_then(|store| store.settings())
             .map_err(|error| error.to_string())
@@ -427,7 +420,7 @@ async fn set_attachment_directory(
     directory: String,
 ) -> Result<AttachmentSettings, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         let mut store = AttachmentStore::open(vault).map_err(|error| error.to_string())?;
         store
             .configure(&directory)
@@ -448,7 +441,7 @@ async fn import_attachment_bytes(
 ) -> Result<AttachmentImport, String> {
     let journal = state.journal.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         let store = AttachmentStore::open(vault).map_err(|error| error.to_string())?;
         let imported = store
             .import_bytes(&note_path, &file_name, &media_type, &bytes)
@@ -469,8 +462,9 @@ async fn import_attachment_path(
 ) -> Result<AttachmentImport, String> {
     let journal = state.journal.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         let store = AttachmentStore::open(vault).map_err(|error| error.to_string())?;
+        access::consume_drop(&source_path)?;
         let imported = store
             .import_path(&note_path, &source_path)
             .map_err(|error| error.to_string())?;
@@ -490,7 +484,7 @@ async fn rollback_attachment_import(
 ) -> Result<bool, String> {
     let journal = state.journal.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         let store = AttachmentStore::open(vault).map_err(|error| error.to_string())?;
         journal.record_any(store.root().join(&relative_path));
         store
@@ -510,7 +504,7 @@ async fn move_attachment_and_repair(
 ) -> Result<AttachmentMoveResult, String> {
     let journal = state.journal.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         let store = AttachmentStore::open(vault).map_err(|error| error.to_string())?;
         journal.record_any(store.root().join(&from));
         journal.record_any(store.root().join(&to));
@@ -529,7 +523,7 @@ async fn move_attachment_and_repair(
 #[tauri::command]
 async fn scan_attachment_issues(root: String) -> Result<Vec<AttachmentIssue>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         AttachmentStore::open(vault)
             .and_then(|store| store.scan_issues())
             .map_err(|error| error.to_string())
@@ -546,7 +540,7 @@ async fn repair_attachment_issue(
 ) -> Result<NoteDocument, String> {
     let journal = state.journal.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         let store = AttachmentStore::open(vault).map_err(|error| error.to_string())?;
         journal.record_any(store.root().join(&issue.note_path));
         store
@@ -560,7 +554,7 @@ async fn repair_attachment_issue(
 #[tauri::command]
 async fn list_attachments(root: String) -> Result<Vec<AttachmentInventoryEntry>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         AttachmentStore::open(vault)
             .and_then(|store| store.inventory())
             .map_err(|error| error.to_string())
@@ -570,12 +564,18 @@ async fn list_attachments(root: String) -> Result<Vec<AttachmentInventoryEntry>,
 }
 
 #[tauri::command]
-async fn attachment_preview_path(root: String, relative_path: String) -> Result<String, String> {
+async fn attachment_preview_path(
+    root: String,
+    relative_path: String,
+) -> Result<tauri::ipc::Response, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
-        AttachmentStore::open(vault)
+        let vault = access::current(root).map_err(|error| error.to_string())?;
+        let path = AttachmentStore::open(vault)
             .and_then(|store| store.preview_path(&relative_path))
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        std::fs::read(path)
+            .map(tauri::ipc::Response::new)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -587,7 +587,7 @@ fn start_vault_watch(
     state: tauri::State<'_, WatchRegistry>,
     root: String,
 ) -> Result<String, String> {
-    let vault = VaultEngine::open(&root).map_err(|error| error.to_string())?;
+    let vault = access::current(&root).map_err(|error| error.to_string())?;
     let watch_id = vault.root().to_string_lossy().into_owned();
     let app_for_events = app.clone();
     let watcher = VaultWatcher::start(vault, state.journal.clone(), move |change| {
@@ -617,7 +617,7 @@ fn stop_vault_watch(
 #[tauri::command]
 async fn sync_vault_search(root: String) -> Result<IndexSummary, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         SearchIndex::open(vault)
             .and_then(|index| index.sync())
             .map_err(|error| error.to_string())
@@ -629,7 +629,7 @@ async fn sync_vault_search(root: String) -> Result<IndexSummary, String> {
 #[tauri::command]
 async fn rebuild_vault_search(root: String) -> Result<IndexSummary, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         SearchIndex::open(vault)
             .and_then(|index| index.rebuild())
             .map_err(|error| error.to_string())
@@ -645,7 +645,7 @@ async fn update_vault_search_entry(
     kind: String,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         SearchIndex::open(vault)
             .and_then(|index| index.update_path(&relative_path, &kind))
             .map_err(|error| error.to_string())
@@ -661,7 +661,7 @@ async fn search_vault(
     limit: usize,
 ) -> Result<Vec<SearchResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         SearchIndex::open(vault)
             .and_then(|index| index.search(&query, limit))
             .map_err(|error| error.to_string())
@@ -673,7 +673,7 @@ async fn search_vault(
 #[tauri::command]
 async fn vault_search_status(root: String) -> Result<IndexStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let vault = VaultEngine::open(root).map_err(|error| error.to_string())?;
+        let vault = access::current(root).map_err(|error| error.to_string())?;
         SearchIndex::open(vault)
             .and_then(|index| index.status())
             .map_err(|error| error.to_string())
@@ -683,10 +683,53 @@ async fn vault_search_status(root: String) -> Result<IndexStatus, String> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[tauri::command]
+async fn knowledge_index(root: String) -> Result<HashMap<String, knowledge::Features>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let vault = access::current(root).map_err(|e| e.to_string())?;
+        SearchIndex::open(vault)
+            .and_then(|i| i.knowledge())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn toggle_task(
+    root: String,
+    path: String,
+    line: usize,
+    source: String,
+    revision: String,
+) -> Result<NoteDocument, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let vault = access::current(root).map_err(|e| e.to_string())?;
+        let doc = knowledge::toggle(vault.clone(), &path, line, &source, &revision)?;
+        SearchIndex::open(vault)
+            .and_then(|i| i.update_path(&path, "modified"))
+            .map_err(|e| e.to_string())?;
+        Ok(doc)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(WatchRegistry::default())
+        .on_window_event(|_, event| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                access::dropped(paths);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            snippets::read_snippets,
+            snippets::save_snippet,
+            snippets::open_snippets_folder,
+            knowledge_index,
+            toggle_task,
+            access::choose_vault,
             app_status,
             load_application_settings,
             save_application_settings,

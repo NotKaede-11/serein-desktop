@@ -29,6 +29,10 @@ colors:
   light-signal-violet-strong: "#6d3fa3"
   light-violet-surface: "#ebe3f8"
   light-violet-selection: "rgba(125, 78, 192, 0.24)"
+  modal-backdrop: "rgba(8, 10, 13, 0.62)"
+  confirmation-backdrop: "rgba(9, 10, 12, 0.82)"
+  modal-shadow: "rgba(0, 0, 0, 0.42)"
+  mask-opaque: "#000"
   caution-ground: "#28231c"
   caution-control: "#352d22"
   caution-rule: "#6d5436"
@@ -49,6 +53,11 @@ typography:
     fontWeight: 650
     lineHeight: 1.15
     letterSpacing: "-0.025em"
+  panel-title:
+    fontFamily: '"Segoe UI Variable", "Segoe UI", system-ui, sans-serif'
+    fontSize: "20px"
+    fontWeight: 650
+    lineHeight: 1.2
   section-title:
     fontFamily: '"Segoe UI Variable", "Segoe UI", system-ui, sans-serif'
     fontSize: "25px"

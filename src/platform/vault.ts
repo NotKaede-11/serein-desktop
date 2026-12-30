@@ -1,4 +1,4 @@
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export interface NoteEntry {
@@ -181,11 +181,17 @@ export interface StoredJsonDocument {
   warning: string | null;
 }
 
+export type Task={line:number;source:string};
+export type Features={revision:string;links:string[];tasks:Task[];tags:string};
+export type Knowledge=Record<string,Features>;
 export interface VaultPort {
+  knowledge?(root:string):Promise<Knowledge>;
+  toggleTask?(root:string,path:string,task:Task,revision:string):Promise<NoteDocument>;
   loadApplicationSettings(): Promise<StoredJsonDocument>;
   saveApplicationSettings(value: unknown): Promise<void>;
   loadVaultWorkspaceSession(root: string): Promise<StoredJsonDocument>;
   saveVaultWorkspaceSession(root: string, value: unknown): Promise<void>;
+  chooseVault?(local: boolean): Promise<string | null>;
   createTestVault(): Promise<VaultSnapshot>;
   openTestVault(root: string): Promise<VaultSnapshot>;
   listNotes(root: string): Promise<NoteEntry[]>;
@@ -230,6 +236,9 @@ export interface VaultPort {
 }
 
 export const nativeVault: VaultPort = {
+  knowledge: root=>invoke("knowledge_index",{root}),
+  toggleTask: (root,path,task,revision)=>invoke("toggle_task",{root,path,...task,revision}),
+  chooseVault: (local) => invoke("choose_vault", { local }),
   loadApplicationSettings: () => invoke<StoredJsonDocument>("load_application_settings"),
   saveApplicationSettings: (value) => invoke<void>("save_application_settings", { value }),
   loadVaultWorkspaceSession: (root) => invoke<StoredJsonDocument>("load_vault_workspace_session", { root }),
@@ -313,7 +322,7 @@ export const nativeVault: VaultPort = {
   listAttachments: (root) =>
     invoke<AttachmentInventoryEntry[]>("list_attachments", { root }),
   attachmentPreviewUrl: async (root, relativePath) =>
-    convertFileSrc(await invoke<string>("attachment_preview_path", { root, relativePath })),
+    URL.createObjectURL(new Blob([await invoke<ArrayBuffer>("attachment_preview_path", { root, relativePath })])),
   syncSearchIndex: (root) =>
     invoke<IndexSummary>("sync_vault_search", { root }),
   rebuildSearchIndex: (root) =>

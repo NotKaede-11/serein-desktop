@@ -1,6 +1,6 @@
 [package]
 name = "serein"
-version = "0.1.0"
+version = "0.2.0"
 description = "A safe, local-first Markdown workspace"
 authors = ["Serein"]
 license = "MIT"
@@ -21,14 +21,20 @@ regex = "1.13.1"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = ["protocol-asset"] }
+tauri = { version = "2", features = [] }
+rfd = { version = "0.15", default-features = false }
 thiserror = "2"
 walkdir = "2"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
-
-[dev-dependencies]
 tempfile = "3"
 
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

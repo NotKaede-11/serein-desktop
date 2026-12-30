@@ -31,7 +31,7 @@ export interface BrowserDemoVaultPort extends VaultPort {
   seedApplicationSettings(value: unknown, warning?: string | null): void;
 }
 
-export function createBrowserDemoVault(): BrowserDemoVaultPort {
+export function createBrowserDemoVault(seed?:Record<string,string>): BrowserDemoVaultPort {
   let applicationSettings: unknown | null = null;
   let applicationSettingsWarning: string | null = null;
   const vaultWorkspaceSessions = new Map<string, unknown>();
@@ -42,7 +42,9 @@ export function createBrowserDemoVault(): BrowserDemoVaultPort {
     ],
     ["Daily/2026-08-23.md", "# Sunday, August 23, 2026\n\nSynthetic daily note.\n"],
   ]);
+  if(seed){files.clear();for(const [path,body] of Object.entries(seed))files.set(path,body)}
   const folders = new Set(["Attachments", "Daily", "Notes"]);
+  for(const path of files.keys())if(path.includes("/"))folders.add(path.slice(0,path.lastIndexOf("/")));
   const trash = new Map<string, { item: TrashItem; content: string }>();
   const versions = new Map<string, VersionPreview>();
   const listeners = new Set<(change: VaultChange) => void>();
@@ -152,6 +154,30 @@ export function createBrowserDemoVault(): BrowserDemoVaultPort {
     async openTestVault(root) {
       if (root !== demoRoot) throw new Error("The previous vault is unavailable or has moved.");
       return snapshot();
+    },
+    async knowledge(){
+      return Object.fromEntries([...files].map(([path,content])=>{
+        let fence="";
+        const links=new Set<string>(),tasks:{line:number;source:string}[]=[],tags=new Set<string>();
+        content.split(/\r?\n/).forEach((source,line)=>{
+          const delim=source.trimStart().slice(0,3);
+          if(delim==="~~~"||delim==="```"){if(!fence||delim===fence)fence=fence?"":delim;return}
+          if(fence)return;
+          if(/^\s*[-+*] \[[ xX]\][ \t]/.test(source))tasks.push({line,source});
+          const text=source.replace(/`[^`]*`/g,"");
+          for(const match of text.matchAll(/\[\[([^#|\]]+)[^\]]*\]\]/g))links.add(match[1].trim());
+          for(const match of text.matchAll(/(?:^|\s)#([\p{L}\d_/-]+)/gu))tags.add(match[1]);
+        });
+        return [path,{links:[...links],tasks,tags:[...tags].join(" "),revision:revision(content)}];
+      }));
+    },
+    async toggleTask(root,path,task,expected){
+      const doc=document(path),lines=doc.content.split("\n");
+      if(doc.revision!==expected||lines[task.line]?.replace(/\r$/,"")!==task.source||!/^\s*[-+*] \[[ xX]\][ \t]/.test(task.source))throw Error("The task changed. Refresh and retry.");
+      lines[task.line]=lines[task.line].replace(/\[([ xX])\]/,(_,c)=>c===" "?"[x]":"[ ]");
+      const result=await this.saveNote(root,path,lines.join("\n"),expected);
+      if(result.status==="conflict")throw Error("The note changed.");
+      return result.document;
     },
     async listNotes() { return snapshot().notes; },
     async readNote(_root, relativePath) { return document(relativePath); },

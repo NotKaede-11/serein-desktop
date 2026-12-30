@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -9,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::vault::{NoteDocument, NoteEntry, VaultEngine, VaultError, INTERNAL_DIR};
+use crate::vault::{NoteDocument, NoteEntry, VaultEngine, VaultError};
 
 const MATCH_START: char = '\u{e000}';
 const MATCH_END: char = '\u{e001}';
@@ -61,6 +62,23 @@ pub struct IndexStatus {
 pub struct SearchIndex {
     vault: VaultEngine,
     database_path: PathBuf,
+    access: Arc<Mutex<()>>,
+}
+
+// Commands independently open short-lived connections. On Windows the last
+// close can checkpoint the WAL while the next command initializes the schema.
+// Keep that entire lifetime ordered per index, without retaining open files.
+fn index_access(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(access) = locks.get(path).and_then(Weak::upgrade) {
+        return access;
+    }
+    locks.retain(|_, value| value.strong_count() > 0);
+    let access = Arc::new(Mutex::new(()));
+    locks.insert(path.to_owned(), Arc::downgrade(&access));
+    access
 }
 
 #[derive(Clone, Copy)]
@@ -71,7 +89,7 @@ struct StoredNote {
 
 impl SearchIndex {
     pub fn open(vault: VaultEngine) -> Result<Self, SearchError> {
-        let database_path = vault.root().join(INTERNAL_DIR).join("index.db");
+        let database_path = vault.data().join("index.db");
         fs::create_dir_all(
             database_path
                 .parent()
@@ -79,6 +97,7 @@ impl SearchIndex {
         )?;
         Ok(Self {
             vault,
+            access: index_access(&database_path),
             database_path,
         })
     }
@@ -88,20 +107,19 @@ impl SearchIndex {
     }
 
     pub fn rebuild(&self) -> Result<IndexSummary, SearchError> {
+        let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         let started = Instant::now();
         let notes = self.vault.list_notes()?;
         let mut connection = self.connection()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute("DELETE FROM note_features", [])?;
         transaction.execute("DELETE FROM note_search", [])?;
         transaction.execute("DELETE FROM note_index_state", [])?;
 
-        for entry in &notes {
-            let document = self.vault.read_note(&entry.relative_path)?;
-            upsert_document(&transaction, entry, &document)?;
-        }
+        self.write_batch(&transaction, &notes.iter().collect::<Vec<_>>())?;
         set_updated_ms(&transaction)?;
         transaction.commit()?;
-        checkpoint(&connection)?;
 
         Ok(IndexSummary {
             indexed_notes: notes.len(),
@@ -112,10 +130,13 @@ impl SearchIndex {
     }
 
     pub fn sync(&self) -> Result<IndexSummary, SearchError> {
+        let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         let started = Instant::now();
         let notes = self.vault.list_notes()?;
         let mut connection = self.connection()?;
-        let stored = stored_notes(&connection)?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let stored = stored_notes(&transaction)?;
         let current_paths: HashSet<&str> = notes
             .iter()
             .map(|note| note.relative_path.as_str())
@@ -134,17 +155,12 @@ impl SearchIndex {
             })
             .collect();
 
-        let transaction = connection.transaction()?;
         for path in &removed {
             remove_document(&transaction, path)?;
         }
-        for entry in &changed {
-            let document = self.vault.read_note(&entry.relative_path)?;
-            upsert_document(&transaction, entry, &document)?;
-        }
+        self.write_batch(&transaction, &changed)?;
         set_updated_ms(&transaction)?;
         transaction.commit()?;
-        checkpoint(&connection)?;
 
         Ok(IndexSummary {
             indexed_notes: notes.len(),
@@ -154,9 +170,44 @@ impl SearchIndex {
         })
     }
 
+    fn write_batch(&self, tx: &Transaction<'_>, entries: &[&NoteEntry]) -> Result<(), SearchError> {
+        // Keep memory bounded, even when the vault has many thousands of notes.
+        let workers = std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .min(6);
+        for batch in entries.chunks(256) {
+            std::thread::scope(|scope| -> Result<(), SearchError> {
+                let (sender, receiver) = std::sync::mpsc::sync_channel(workers * 2);
+                for group in batch.chunks(batch.len().div_ceil(workers)) {
+                    let sender = sender.clone();
+                    scope.spawn(move || {
+                        for entry in group {
+                            let parsed = self.vault.read_note(&entry.relative_path).map(|doc| {
+                                let fields = extract_markdown(&doc.content);
+                                (*entry, doc, fields)
+                            });
+                            if sender.send(parsed).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                drop(sender);
+                for result in receiver {
+                    let (entry, document, fields) = result?;
+                    upsert_document(tx, entry, &document, fields)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn update_path(&self, relative_path: &str, _kind: &str) -> Result<(), SearchError> {
+        let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         let mut connection = self.connection()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         match self.vault.read_note(relative_path) {
             Ok(document) => {
                 let entry = NoteEntry {
@@ -169,18 +220,23 @@ impl SearchIndex {
                     byte_length: document.content.len() as u64,
                     modified_ms: document.modified_ms,
                 };
-                upsert_document(&transaction, &entry, &document)?;
+                upsert_document(
+                    &transaction,
+                    &entry,
+                    &document,
+                    extract_markdown(&document.content),
+                )?;
             }
             Err(VaultError::NoteNotFound) => remove_document(&transaction, relative_path)?,
             Err(error) => return Err(error.into()),
         }
         set_updated_ms(&transaction)?;
         transaction.commit()?;
-        checkpoint(&connection)?;
         Ok(())
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>, SearchError> {
+        let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         let Some(compiled) = compile_query(query) else {
             return Ok(Vec::new());
         };
@@ -213,7 +269,23 @@ impl SearchIndex {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn knowledge(&self) -> Result<HashMap<String, crate::knowledge::Features>, SearchError> {
+        let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
+        let connection = self.connection()?;
+        let mut read = connection.prepare("SELECT path,metadata FROM note_features")?;
+        let mut result = HashMap::new();
+        for row in read.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (path, json) = row?;
+            result.insert(
+                path,
+                serde_json::from_str(&json).map_err(std::io::Error::other)?,
+            );
+        }
+        Ok(result)
+    }
+
     pub fn status(&self) -> Result<IndexStatus, SearchError> {
+        let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         if !self.database_path.exists() {
             return Ok(IndexStatus {
                 ready: false,
@@ -249,6 +321,7 @@ impl SearchIndex {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
+             CREATE TABLE IF NOT EXISTS note_features(path TEXT PRIMARY KEY,metadata TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS note_index_state (
                  relative_path TEXT PRIMARY KEY,
                  modified_ms INTEGER NOT NULL,
@@ -270,6 +343,17 @@ impl SearchIndex {
                  tokenize = 'unicode61 remove_diacritics 2'
              );",
         )?;
+        // Earlier disposable indexes did not share rowids between FTS and state.
+        if connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? < 3 {
+            connection.execute_batch(
+                "BEGIN IMMEDIATE;
+                DELETE FROM note_search;
+                DELETE FROM note_index_state;
+                DELETE FROM note_features;
+                 PRAGMA user_version=3;
+                COMMIT;",
+            )?;
+        }
         Ok(connection)
     }
 }
@@ -293,39 +377,32 @@ fn upsert_document(
     transaction: &Transaction<'_>,
     entry: &NoteEntry,
     document: &NoteDocument,
+    extracted: ExtractedMarkdown,
 ) -> Result<(), rusqlite::Error> {
-    let extracted = extract_markdown(&document.content);
-    transaction.execute(
-        "DELETE FROM note_search WHERE relative_path = ?1",
-        [&entry.relative_path],
-    )?;
-    transaction.execute(
-        "INSERT INTO note_search (
-             relative_path, file_name, body, headings, tags, frontmatter, tasks, attachments
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            entry.relative_path,
-            entry.file_name,
-            document.content,
-            extracted.headings,
-            extracted.tags,
-            extracted.frontmatter,
-            extracted.tasks,
-            extracted.attachments,
-        ],
-    )?;
-    transaction.execute(
-        "INSERT INTO note_index_state (relative_path, modified_ms, byte_length)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(relative_path) DO UPDATE SET
-             modified_ms = excluded.modified_ms,
-             byte_length = excluded.byte_length",
-        params![
-            entry.relative_path,
-            entry.modified_ms as i64,
-            entry.byte_length as i64,
-        ],
-    )?;
+    let mut meta = extracted.features;
+    meta.tags.clone_from(&extracted.tags);
+    if !meta.tasks.is_empty() {
+        meta.revision.clone_from(&document.revision);
+    }
+    if meta.tags.is_empty() && meta.tasks.is_empty() && meta.links.is_empty() {
+        transaction
+            .prepare_cached("DELETE FROM note_features WHERE path=?1")?
+            .execute([&entry.relative_path])?;
+    } else {
+        let json = serde_json::to_string(&meta)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        transaction
+            .prepare_cached("INSERT OR REPLACE INTO note_features VALUES (?1,?2)")?
+            .execute(params![entry.relative_path, json])?;
+    }
+    let id: i64 = transaction.prepare_cached(
+        "INSERT INTO note_index_state(relative_path, modified_ms, byte_length)
+         VALUES (?1,?2,?3)
+         ON CONFLICT(relative_path) DO UPDATE SET modified_ms=excluded.modified_ms,byte_length=excluded.byte_length
+         RETURNING rowid")?.query_row(params![entry.relative_path,entry.modified_ms as i64,entry.byte_length as i64], |row| row.get(0))?;
+    transaction.prepare_cached(
+        "INSERT OR REPLACE INTO note_search(rowid,relative_path,file_name,body,headings,tags,frontmatter,tasks,attachments)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?.execute(params![id,entry.relative_path,entry.file_name,document.content,extracted.headings,extracted.tags,extracted.frontmatter,extracted.tasks,extracted.attachments])?;
     Ok(())
 }
 
@@ -333,8 +410,11 @@ fn remove_document(
     transaction: &Transaction<'_>,
     relative_path: &str,
 ) -> Result<(), rusqlite::Error> {
+    transaction
+        .prepare_cached("DELETE FROM note_features WHERE path=?1")?
+        .execute([relative_path])?;
     transaction.execute(
-        "DELETE FROM note_search WHERE relative_path = ?1",
+        "DELETE FROM note_search WHERE rowid = (SELECT rowid FROM note_index_state WHERE relative_path=?1)",
         [relative_path],
     )?;
     transaction.execute(
@@ -358,12 +438,9 @@ fn set_updated_ms(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> 
     Ok(())
 }
 
-fn checkpoint(connection: &Connection) -> Result<(), rusqlite::Error> {
-    connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-}
-
 #[derive(Default)]
 struct ExtractedMarkdown {
+    features: crate::knowledge::Features,
     headings: String,
     tags: String,
     frontmatter: String,
@@ -372,7 +449,10 @@ struct ExtractedMarkdown {
 }
 
 fn extract_markdown(content: &str) -> ExtractedMarkdown {
-    let mut result = ExtractedMarkdown::default();
+    let mut result = ExtractedMarkdown {
+        features: crate::knowledge::Features::parse(content),
+        ..Default::default()
+    };
     let lines: Vec<&str> = content.lines().collect();
 
     if lines.first().is_some_and(|line| line.trim() == "---") {

@@ -2,7 +2,7 @@ import { commandDefinitions, createDefaultShortcutBindings, type ShortcutBinding
 import type { EditorMode } from "../workspace/noteSessions";
 import type { LayoutPreset } from "../workspace/layoutPresets";
 
-export type ThemeMode = "system" | "dark" | "light";
+export type ThemeMode = "system" | "dark" | "light" | "pine" | "ink" | "paper";
 export type InterfaceDensity = "compact" | "comfortable" | "spacious";
 export type StartupBehavior = "last-session" | "pinned-tabs" | "home" | "vault-chooser" | "blank";
 
@@ -53,6 +53,9 @@ export interface ApplicationSettings {
   advanced: {
     safeMode: boolean;
     customCss: string;
+    dailyFolder:string;
+    dailyTemplate:string;
+    enabledSnippets:string[];
   };
 }
 
@@ -104,7 +107,7 @@ export function createDefaultApplicationSettings(): ApplicationSettings {
     },
     shortcuts: createDefaultShortcutBindings(commandDefinitions),
     startup: { behavior: "last-session", lastVaultRoot: null },
-    advanced: { safeMode: false, customCss: "" },
+    advanced: { safeMode: false, customCss: "", dailyFolder:"Daily",dailyTemplate:"# {{date}}\n\n",enabledSnippets:[] },
   };
 }
 
@@ -120,7 +123,7 @@ function normalizeCurrent(value: Record<string, unknown>): ApplicationSettings {
   const navigation = value.navigation as Partial<ApplicationSettings["navigation"]>;
   const startup = value.startup as Partial<ApplicationSettings["startup"]>;
   const advanced = value.advanced as Partial<ApplicationSettings["advanced"]>;
-  const themes: ThemeMode[] = ["system", "dark", "light"];
+  const themes: ThemeMode[] = ["system","dark","light","pine","ink","paper"];
   const densities: InterfaceDensity[] = ["compact", "comfortable", "spacious"];
   const modes: EditorMode[] = ["editor", "split", "preview"];
   const startupBehaviors: StartupBehavior[] = ["last-session", "pinned-tabs", "home", "vault-chooser", "blank"];
@@ -176,6 +179,9 @@ function normalizeCurrent(value: Record<string, unknown>): ApplicationSettings {
     },
     advanced: {
       safeMode: typeof advanced.safeMode === "boolean" ? advanced.safeMode : defaults.advanced.safeMode,
+      dailyFolder:typeof advanced.dailyFolder==="string"?advanced.dailyFolder:"Daily",
+      dailyTemplate:typeof advanced.dailyTemplate==="string"?advanced.dailyTemplate:defaults.advanced.dailyTemplate,
+      enabledSnippets:Array.isArray(advanced.enabledSnippets)?advanced.enabledSnippets.filter((v):v is string=>typeof v==="string"):[],
       customCss: typeof advanced.customCss === "string" ? advanced.customCss.slice(0, 100_000) : defaults.advanced.customCss,
     },
   };

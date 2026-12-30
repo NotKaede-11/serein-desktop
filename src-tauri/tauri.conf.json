@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Serein",
   "mainBinaryName": "Serein",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "io.serein.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -23,25 +23,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' customprotocol: asset:; connect-src ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data: blob:; style-src 'self' 'unsafe-inline'",
-      "assetProtocol": {
-        "enable": true,
-        "scope": {
-          "allow": [
-            "$TEMP/serein-synthetic-vaults/**",
-            "$TEMP/hushnote-synthetic-vaults/**",
-            "$TEMP/writ-io-synthetic-vaults/**"
-          ],
-          "deny": [
-            "$TEMP/serein-synthetic-vaults/**/.serein/**",
-            "$TEMP/hushnote-synthetic-vaults/**/.hushnote/**",
-            "$TEMP/hushnote-synthetic-vaults/**/.serein/**",
-            "$TEMP/writ-io-synthetic-vaults/**/.writ/**",
-            "$TEMP/writ-io-synthetic-vaults/**/.hushnote/**",
-            "$TEMP/writ-io-synthetic-vaults/**/.serein/**"
-          ]
-        }
-      }
+      "csp": "default-src 'self' customprotocol:; connect-src ipc: http://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'"
     }
   },
   "bundle": {

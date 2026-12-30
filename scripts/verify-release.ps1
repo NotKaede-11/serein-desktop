@@ -27,6 +27,18 @@ if ($config.bundle.windows.webviewInstallMode.type -ne 'downloadBootstrapper') {
 if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
     throw "Missing release executable: $binary"
 }
+function Get-GuiSubsystem([byte[]]$Image) {
+    $pe = [BitConverter]::ToInt32($Image, 0x3c)
+    if ([BitConverter]::ToUInt16($Image, 0) -ne 0x5a4d -or
+        [BitConverter]::ToUInt32($Image, $pe) -ne 0x4550 -or
+        [BitConverter]::ToUInt16($Image, $pe + 24) -ne 0x20b) {
+        throw 'Expected a Windows PE32+ image.'
+    }
+    $subsystem = [BitConverter]::ToUInt16($Image, $pe + 24 + 68)
+    if ($subsystem -ne 2) { throw "Expected WINDOWS_GUI (2), found $subsystem." }
+    return $subsystem
+}
+$releaseSubsystem = Get-GuiSubsystem ([IO.File]::ReadAllBytes($binary))
 $versionInfo = (Get-Item -LiteralPath $binary).VersionInfo
 if ($versionInfo.ProductName -ne 'Serein' -or $versionInfo.FileDescription -ne 'Serein') {
     throw 'Windows executable metadata is not branded as Serein.'
@@ -49,6 +61,20 @@ if (-not (Test-Path -LiteralPath $portableArchive -PathType Leaf)) {
 [System.Reflection.Assembly]::LoadWithPartialName('System.IO.Compression.FileSystem') | Out-Null
 $portableZip = [System.IO.Compression.ZipFile]::OpenRead($portableArchive)
 try {
+    $stream = $portableZip.GetEntry('Serein.exe').Open()
+    $memory = [IO.MemoryStream]::new()
+    try {
+        $stream.CopyTo($memory)
+        $portableSubsystem = Get-GuiSubsystem ($memory.ToArray())
+        $memory.Position = 0
+        $portableHash = (Get-FileHash -Algorithm SHA256 -InputStream $memory).Hash
+        if ($portableHash -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash) {
+            throw 'Portable Serein.exe differs from the release executable.'
+        }
+    } finally {
+        $stream.Dispose()
+        $memory.Dispose()
+    }
     $portableEntries = @($portableZip.Entries | Where-Object { $_.Name } | ForEach-Object { $_.FullName.Replace('\', '/') } | Sort-Object)
 } finally {
     $portableZip.Dispose()
@@ -66,6 +92,9 @@ if ($unexpectedPayloads.Count) {
     Product = $versionInfo.ProductName
     Version = $versionInfo.ProductVersion
     Binary = $binary
+    ReleaseSubsystem = $releaseSubsystem
+    PortableSubsystem = $portableSubsystem
+    ExecutableSHA256 = $portableHash
     Installer = $previewInstaller
     Portable = $portableArchive
     InstallMode = $config.bundle.windows.nsis.installMode

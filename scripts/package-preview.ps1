@@ -29,3 +29,8 @@ $artifacts | ForEach-Object {
         SHA256 = $hash.Hash
     }
 } | Format-Table -AutoSize
+
+$artifacts | ForEach-Object {
+    $digest = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$digest  $([IO.Path]::GetFileName($_))"
+} | Set-Content -Encoding ascii -LiteralPath (Join-Path $artifactRoot 'SHA256SUMS.txt')

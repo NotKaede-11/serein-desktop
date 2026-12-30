@@ -34,12 +34,12 @@ describe("native-shaped workspace flow", () => {
     await user.click(screen.getByRole("button", { name: "Preview" }));
     expect(await screen.findByRole("heading", { name: "Welcome to Serein" })).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.click(screen.getByRole("button", { name: "Balanced Vault layout" }));
+    await user.click(await screen.findByRole("button", { name: "Balanced Vault layout" }));
 
     expect(screen.getByTestId("workspace")).toHaveAttribute("data-layout", "balanced-vault");
     expect(screen.getByLabelText("Note previews")).toBeVisible();
     expect(screen.queryByLabelText("Recent notes")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Calendar — Phase 2" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Calendar" })).toBeEnabled();
   });
 
   it("keeps real file context available on demand in Balanced Vault", async () => {
@@ -48,7 +48,7 @@ describe("native-shaped workspace flow", () => {
     await screen.findByRole("tab", { name: "Welcome" });
 
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.click(screen.getByRole("button", { name: "Balanced Vault layout" }));
+    await user.click(await screen.findByRole("button", { name: "Balanced Vault layout" }));
     await user.click(screen.getByRole("button", { name: "Close settings" }));
     expect(screen.queryByLabelText("Note context")).not.toBeInTheDocument();
 
@@ -184,7 +184,7 @@ describe("native-shaped workspace flow", () => {
     await screen.findByRole("tab", { name: "Welcome" });
 
     await user.click(screen.getByRole("button", { name: "Search" }));
-    const input = screen.getByRole("searchbox", { name: "Search vault" });
+    const input = await screen.findByRole("searchbox", { name: "Search vault" });
     await user.type(input, "Synthetic daily");
     expect(await screen.findByRole("mark")).toHaveTextContent(/Synthetic daily/i);
     await user.click(screen.getByRole("button", { name: /2026-08-23.*Daily\/2026-08-23\.md/i }));
@@ -193,7 +193,7 @@ describe("native-shaped workspace flow", () => {
     await waitFor(() => expect(screen.getByRole("textbox")).toHaveFocus());
 
     fireEvent.keyDown(window, { key: "f", ctrlKey: true, shiftKey: true });
-    expect(screen.getByRole("searchbox", { name: "Search vault" })).toHaveFocus();
+    expect(await screen.findByRole("searchbox", { name: "Search vault" })).toHaveFocus();
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => expect(screen.getByRole("textbox")).toHaveFocus());
   });
@@ -289,7 +289,7 @@ describe("native-shaped workspace flow", () => {
     await user.click(screen.getByRole("menuitem", { name: "Move to Trash" }));
     await user.click(screen.getByRole("button", { name: "Move to Trash" }));
     await user.click(screen.getByRole("button", { name: "Open Trash" }));
-    expect(screen.getByRole("heading", { name: "Trash" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Trash" })).toBeVisible();
     await user.click(screen.getByRole("checkbox", { name: /Welcome/ }));
     await user.click(screen.getByRole("button", { name: "Restore" }));
     expect(await screen.findByText("Trash is empty")).toBeVisible();
@@ -321,7 +321,7 @@ describe("native-shaped workspace flow", () => {
     await screen.findByText("Saved");
 
     await user.click(screen.getByRole("button", { name: "History" }));
-    const history = screen.getByRole("complementary", { name: "Version history" });
+    const history = await screen.findByRole("complementary", { name: "Version history" });
     expect(history).toBeVisible();
     await user.click(within(history).getByRole("button", { name: "Preview" }));
     expect(await within(history).findByText(/browser preview uses generated/i)).toBeVisible();
@@ -501,7 +501,7 @@ describe("native-shaped workspace flow", () => {
     fireEvent.contextMenu(welcome);
     await user.click(screen.getByRole("menuitem", { name: "Open in second group" }));
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.click(screen.getByRole("button", { name: "Balanced Vault layout" }));
+    await user.click(await screen.findByRole("button", { name: "Balanced Vault layout" }));
     fireEvent.change(screen.getByLabelText("Explorer width"), { target: { value: "280" } });
     await waitFor(() => expect(saveSession).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({
       layout: expect.objectContaining({
@@ -536,7 +536,7 @@ describe("native-shaped workspace flow", () => {
 
     expect(screen.getByRole("button", { name: "Study Desk layout" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("button", { name: "Quiet Focus layout" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Balanced Vault layout" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Balanced Vault layout" })).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Delete Study Desk layout" }));
 
     expect(screen.queryByRole("button", { name: "Study Desk layout" })).not.toBeInTheDocument();
@@ -552,7 +552,7 @@ describe("native-shaped workspace flow", () => {
     await user.click(screen.getByRole("button", { name: "Settings" }));
     await user.click(screen.getByRole("button", { name: "Appearance" }));
     fireEvent.change(screen.getByLabelText("UI scale"), { target: { value: "1.5" } });
-    expect(screen.getByRole("main")).toHaveStyle({ "--ui-font-size": "19.5px", "--ribbon-width": "66px" });
+    expect(screen.getByRole("main")).toHaveStyle({ "--base-ui-font-size": "19.5px", "--base-ribbon-width": "66px" });
     expect(screen.getByRole("main").style.transform).toBe("");
 
     await user.click(screen.getByRole("button", { name: "Advanced" }));
@@ -587,7 +587,7 @@ describe("native-shaped workspace flow", () => {
 
     expect(screen.getByRole("heading", { name: "Serein" })).toBeVisible();
     expect(screen.getByText("Pronounced seh-reen.")).toBeVisible();
-    expect(screen.getByText("0.1.0")).toBeVisible();
+    expect(screen.getByText("0.2.0")).toBeVisible();
     expect(screen.getByText("Offline capable")).toBeVisible();
     expect(screen.getByText("Zero telemetry")).toBeVisible();
   });

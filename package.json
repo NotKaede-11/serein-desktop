@@ -1,7 +1,7 @@
 {
   "name": "serein",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A quiet, local-first Markdown workspace for Windows.",
   "license": "MIT",
   "keywords": [
@@ -29,6 +29,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@codemirror/autocomplete": "^6.20.4",
     "@codemirror/commands": "^6.11.0",
     "@codemirror/lang-markdown": "^6.5.2",
     "@codemirror/search": "^6.7.1",

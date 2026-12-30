@@ -46,6 +46,7 @@ pub enum VaultError {
 #[derive(Clone, Debug)]
 pub struct VaultEngine {
     root: PathBuf,
+    data: PathBuf,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -138,7 +139,63 @@ impl VaultEngine {
         migrate_internal_directory(&root)?;
         migrate_synthetic_marker(&root, &marker_path)?;
 
-        Ok(Self { root })
+        Self::from_folder(root, None)
+    }
+
+    /// Called only after a native selection, or with an app-owned grant.
+    pub fn from_folder(path: PathBuf, external: Option<PathBuf>) -> Result<Self, VaultError> {
+        let root = path.canonicalize()?;
+        if !root.is_dir() {
+            return Err(VaultError::VaultUnavailable);
+        }
+        let data = external.unwrap_or_else(|| root.join(INTERNAL_DIR));
+        let engine = Self { root, data };
+        engine.check_storage()?;
+        Ok(engine)
+    }
+
+    pub fn data(&self) -> &Path {
+        &self.data
+    }
+
+    pub fn check_storage(&self) -> Result<(), VaultError> {
+        if self.root.canonicalize()? != self.root {
+            return Err(VaultError::InvalidRelativePath);
+        }
+        if (self.data.try_exists()? || self.data.is_symlink())
+            && (is_link(&self.data)? || !self.data.is_dir())
+        {
+            return Err(VaultError::InvalidRelativePath);
+        }
+        for name in [
+            "index.db",
+            "index.db-wal",
+            "index.db-shm",
+            "workspace-session.json",
+            "attachments.json",
+            "recovery-settings.json",
+        ] {
+            let child = self.data.join(name);
+            if child.is_symlink() || (child.is_dir() && is_link(&child)?) {
+                return Err(VaultError::InvalidRelativePath);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_tree(&self) -> Result<(), VaultError> {
+        self.check_storage()?;
+        if self.data.exists() {
+            for e in WalkDir::new(&self.data).follow_links(false) {
+                let item = e.map_err(|_| VaultError::InvalidRelativePath)?;
+                if item.file_type().is_symlink()
+                    || (item.file_type().is_dir() && is_link(item.path())?)
+                {
+                    return Err(VaultError::InvalidRelativePath);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -159,7 +216,7 @@ impl VaultEngine {
             .min_depth(1)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|entry| !is_internal_entry_name(entry.file_name()))
+            .filter_entry(visible_entry)
         {
             let entry = entry.map_err(|error| {
                 VaultError::Io(error.into_io_error().unwrap_or_else(|| {
@@ -188,7 +245,7 @@ impl VaultEngine {
         for entry in WalkDir::new(&self.root)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|entry| !is_internal_entry_name(entry.file_name()))
+            .filter_entry(visible_entry)
         {
             let entry = entry.map_err(|error| {
                 VaultError::Io(error.into_io_error().unwrap_or_else(|| {
@@ -291,13 +348,23 @@ impl VaultEngine {
     ) -> Result<NoteDocument, VaultError> {
         let normalized = validate_relative_note_path(relative_path)?;
         let target = self.resolve_new_path(&normalized)?;
+        let temporary = temporary_sibling(&target)?;
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(&target)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
+            .open(&temporary)?;
+        let result = (|| -> std::io::Result<()> {
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            #[cfg(windows)]
+            rename_new(&temporary, &target)?;
+            #[cfg(not(windows))]
+            fs::hard_link(&temporary, &target)?;
+            Ok(())
+        })();
+        let _ = fs::remove_file(temporary);
+        result?;
         self.read_note(relative_path)
     }
 
@@ -338,7 +405,7 @@ impl VaultEngine {
             .join("trash")
             .join(&id)
             .join(&normalized);
-        let destination = self.root.join(&trash_relative);
+        let destination = self.data.join("trash").join(&id).join(&normalized);
         let parent = destination
             .parent()
             .ok_or(VaultError::InvalidRelativePath)?;
@@ -363,13 +430,12 @@ impl VaultEngine {
         if portable_path(&expected_trashed) != record.trashed_path {
             return Err(VaultError::InvalidRelativePath);
         }
-        let source = self.root.join(&expected_trashed);
+        let source = self.data.join("trash").join(id).join(&original);
         let source_canonical = source
             .canonicalize()
             .map_err(|_| VaultError::NoteNotFound)?;
         let trash_root = self
-            .root
-            .join(INTERNAL_DIR)
+            .data
             .join("trash")
             .canonicalize()
             .map_err(|_| VaultError::VaultUnavailable)?;
@@ -378,7 +444,7 @@ impl VaultEngine {
         }
         let destination = self.resolve_new_path(&original)?;
         fs::rename(source_canonical, destination)?;
-        let trash_group = self.root.join(INTERNAL_DIR).join("trash").join(&record.id);
+        let trash_group = self.data.join("trash").join(&record.id);
         let _ = fs::remove_dir_all(trash_group);
         Ok(())
     }
@@ -434,7 +500,7 @@ impl VaultEngine {
         let canonical = joined
             .canonicalize()
             .map_err(|_| VaultError::NoteNotFound)?;
-        if !canonical.starts_with(&self.root) || !canonical.is_file() {
+        if canonical != joined || !canonical.starts_with(&self.root) || !canonical.is_file() {
             return Err(VaultError::InvalidRelativePath);
         }
         Ok((canonical, normalized))
@@ -449,7 +515,7 @@ impl VaultEngine {
         let canonical = joined
             .canonicalize()
             .map_err(|_| VaultError::NoteNotFound)?;
-        if !canonical.starts_with(&self.root) || canonical == self.root {
+        if canonical != joined || !canonical.starts_with(&self.root) || canonical == self.root {
             return Err(VaultError::InvalidRelativePath);
         }
         Ok((canonical, normalized))
@@ -462,10 +528,16 @@ impl VaultEngine {
             .join(parent)
             .canonicalize()
             .map_err(|_| VaultError::NoteNotFound)?;
-        if !parent_canonical.starts_with(&self.root) || !parent_canonical.is_dir() {
+        if parent_canonical != self.root.join(parent)
+            || !parent_canonical.starts_with(&self.root)
+            || !parent_canonical.is_dir()
+        {
             return Err(VaultError::InvalidRelativePath);
         }
         let target = self.root.join(normalized);
+        if target.is_symlink() {
+            return Err(VaultError::InvalidRelativePath);
+        }
         if target.exists() {
             return Err(VaultError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -518,6 +590,24 @@ pub(crate) fn temporary_sibling(target: &Path) -> Result<PathBuf, VaultError> {
 
 #[cfg(windows)]
 pub(crate) fn atomic_replace(source: &Path, target: &Path) -> Result<(), VaultError> {
+    move_windows(source, target, true)?;
+    Ok(())
+}
+
+pub(crate) fn rename_new(source: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return move_windows(source, target, false);
+    #[cfg(not(windows))]
+    {
+        if target.try_exists()? {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(source, target)
+    }
+}
+
+#[cfg(windows)]
+fn move_windows(source: &Path, target: &Path, replace: bool) -> std::io::Result<()> {
     use std::{iter, os::windows::ffi::OsStrExt};
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -537,11 +627,16 @@ pub(crate) fn atomic_replace(source: &Path, target: &Path) -> Result<(), VaultEr
         MoveFileExW(
             source_wide.as_ptr(),
             target_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            MOVEFILE_WRITE_THROUGH
+                | if replace {
+                    MOVEFILE_REPLACE_EXISTING
+                } else {
+                    0
+                },
         )
     };
     if result == 0 {
-        return Err(VaultError::Io(std::io::Error::last_os_error()));
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -562,7 +657,16 @@ pub(crate) fn validate_relative_note_path(path: &str) -> Result<PathBuf, VaultEr
 
 pub(crate) fn validate_relative_entry_path(path: &str) -> Result<PathBuf, VaultError> {
     let candidate = PathBuf::from(path);
-    if candidate.as_os_str().is_empty()
+    if path.contains([':', '\0'])
+        || path.split(['/', '\\']).any(|part| {
+            part.is_empty()
+                || part.ends_with([' ', '.'])
+                || is_internal_entry_name(part.as_ref())
+                || part.eq_ignore_ascii_case(SYNTHETIC_VAULT_MARKER)
+                || part.eq_ignore_ascii_case(HUSHNOTE_SYNTHETIC_VAULT_MARKER)
+                || part.eq_ignore_ascii_case(LEGACY_SYNTHETIC_VAULT_MARKER)
+        })
+        || candidate.as_os_str().is_empty()
         || candidate.is_absolute()
         || candidate.components().any(|component| {
             matches!(
@@ -624,8 +728,30 @@ fn modified_ms(metadata: &fs::Metadata) -> u64 {
         .map_or(0, |duration| duration.as_millis() as u64)
 }
 
+pub(crate) fn is_link(path: &Path) -> std::io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok(meta.file_attributes() & 0x400 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(meta.is_symlink())
+    }
+}
+
+pub(crate) fn visible_entry(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() == 0
+        || (!is_internal_entry_name(entry.file_name())
+            && !entry.file_type().is_symlink()
+            && (!entry.file_type().is_dir() || !is_link(entry.path()).unwrap_or(true)))
+}
+
 fn is_internal_entry_name(value: &std::ffi::OsStr) -> bool {
-    value.eq_ignore_ascii_case(INTERNAL_DIR)
+    value.eq_ignore_ascii_case(".git")
+        || value.eq_ignore_ascii_case(".obsidian")
+        || value.eq_ignore_ascii_case(INTERNAL_DIR)
         || value.eq_ignore_ascii_case(HUSHNOTE_INTERNAL_DIR)
         || value.eq_ignore_ascii_case(LEGACY_INTERNAL_DIR)
 }

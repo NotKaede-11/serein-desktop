@@ -335,6 +335,39 @@ describe("VaultWorkspaceController", () => {
     await controller.dispose();
   });
 
+  it("ignores late watcher reads after switching tabs and closes cleanly", async () => {
+    const port = new MemoryVaultPort();
+    const controller = new VaultWorkspaceController(port);
+    await controller.initialize();
+    let resolve!: (note: NoteDocument) => void;
+    const promise = new Promise<NoteDocument>(done => { resolve = done; });
+    const read = vi.spyOn(port, "readNote").mockReturnValueOnce(promise);
+    await port.externalEdit("Notes/Welcome.md", "delayed\r\n");
+    expect(read).toHaveBeenCalled();
+    await controller.openNote("Daily/2026-08-23.md");
+    resolve({relativePath:"Notes/Welcome.md",content:"delayed\r\n",revision:"late",modifiedMs:0});
+    await vi.runAllTimersAsync();
+    expect(controller.getSnapshot().content).toBe("# Daily\n");
+    expect(await controller.prepareClose()).toBe(true);
+    expect(port.saveCalls).toBe(0);
+    await controller.dispose();
+  });
+
+  it("flushes a pending edit on close and blocks a genuine conflict", async () => {
+    const port = new MemoryVaultPort();
+    const controller = new VaultWorkspaceController(port);
+    await controller.initialize();
+    controller.updateContent("draft\r\n");
+    await port.externalEdit("Notes/Welcome.md", "# Welcome\n");
+    expect(await controller.prepareClose()).toBe(true);
+    expect(port.files.get("Notes/Welcome.md")).toBe("draft\r\n");
+    controller.updateContent("unsaved");
+    port.files.set("Notes/Welcome.md","outside");
+    expect(await controller.prepareClose()).toBe(false);
+    expect(controller.getSnapshot().saveState).toBe("conflict");
+    await controller.dispose();
+  });
+
   it("reloads clean external edits and protects simultaneous edits with a conflict", async () => {
     const port = new MemoryVaultPort();
     const controller = new VaultWorkspaceController(port, { debounceMs: 750 });

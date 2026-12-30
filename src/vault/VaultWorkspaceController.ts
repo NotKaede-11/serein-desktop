@@ -97,6 +97,8 @@ export class VaultWorkspaceController {
   private lifecycleGeneration = 0;
   private debounceMs: number;
   private editVersion = 0;
+  private navigation = 0;
+  private watcherRead = 0;
   private inFlightSave: Promise<void> | null = null;
   private inFlightPathMutation: Promise<void> | null = null;
 
@@ -133,6 +135,7 @@ export class VaultWorkspaceController {
         this.port.getRecoverySettings(snapshot.root),
         this.port.listTrash(snapshot.root),
       ]);
+      if (!this.isCurrentLifecycle(generation)) return;
       this.patch({
         root: snapshot.root,
         notes: snapshot.notes,
@@ -220,7 +223,11 @@ export class VaultWorkspaceController {
       await this.saveNow();
     }
     if (this.state.conflict || this.state.saveState === "error") return;
+    const request = ++this.navigation;
+    const version = this.editVersion;
     const document = await this.port.readNote(root, relativePath);
+    if (this.disposed || request !== this.navigation || version !== this.editVersion || this.state.root !== root) return;
+    this.watcherRead++;
     this.editVersion += 1;
     this.patch({
       activePath: relativePath,
@@ -230,6 +237,12 @@ export class VaultWorkspaceController {
       conflict: null,
       error: null,
     });
+  }
+
+  async prepareClose() {
+    if (this.inFlightPathMutation) await this.inFlightPathMutation;
+    if (this.state.saveState === "saving" || this.state.saveState === "unsaved") await this.saveNow();
+    return !this.state.document || this.state.saveState === "saved";
   }
 
   async saveNow() {
@@ -344,14 +357,14 @@ export class VaultWorkspaceController {
     });
   }
 
-  async createNote(relativePath: string) {
+  async createNote(relativePath: string, initial?:string) {
     const root = this.requireRoot();
     if (this.state.saveState === "unsaved" || this.state.saveState === "saving") await this.saveNow();
     if (this.state.conflict || this.state.saveState === "error") {
       throw new Error("Save the current note successfully before creating another note.");
     }
     const title = relativePath.split("/").at(-1)?.replace(/\.md$/i, "") || "Untitled";
-    const document = await this.port.createNote(root, relativePath, `# ${title}\n\n`);
+    const document = await this.port.createNote(root, relativePath, initial ?? `# ${title}\n\n`);
     await this.refreshSnapshot();
     this.editVersion += 1;
     this.patch({
@@ -361,6 +374,16 @@ export class VaultWorkspaceController {
       saveState: "saved",
       conflict: null,
     });
+  }
+
+  async toggleTask(path:string,task:import("../platform/vault").Task,revision:string) {
+    const root=this.requireRoot();
+    if(!this.port.toggleTask || this.state.saveState!=="saved") throw Error("Save your edits before changing a task.");
+    const version=this.editVersion;
+    const document=await this.port.toggleTask(root,path,task,revision);
+    if(this.state.activePath===path && this.editVersion===version && this.state.saveState==="saved") {
+      this.patch({document,content:document.content});
+    }
   }
 
   async createFolder(relativePath: string) {
@@ -817,6 +840,10 @@ export class VaultWorkspaceController {
       });
     }
     if (change.origin === "serein") return;
+    const generation = this.lifecycleGeneration;
+    const request = change.relativePath === this.state.activePath ? ++this.watcherRead : null;
+    const stillActive = () => this.isCurrentLifecycle(generation) && request === this.watcherRead &&
+      change.relativePath === this.state.activePath;
     try {
       if (!isMarkdown) {
         const attachmentIssues = await this.port.scanAttachmentIssues(this.state.root);
@@ -824,8 +851,10 @@ export class VaultWorkspaceController {
         return;
       }
       await this.refreshSnapshot();
-      if (change.relativePath !== this.state.activePath) return;
-      if (change.kind === "removed") {
+      if (!stillActive()) return;
+      if (this.inFlightSave) await this.inFlightSave;
+      if (!stillActive()) return;
+      if (change.kind === "removed" && !this.state.notes.some(n => n.relativePath === change.relativePath)) {
         this.clearTimer();
         this.patch({
           saveState: "error",
@@ -833,7 +862,10 @@ export class VaultWorkspaceController {
         });
         return;
       }
+      const current = this.state.document;
       const disk = await this.port.readNote(this.state.root, change.relativePath);
+      // Atomic replacement may send several events for the same revision.
+      if (!stillActive() || this.state.document !== current || current?.revision === disk.revision) return;
       if (this.state.saveState === "saved") {
         this.editVersion += 1;
         this.patch({ document: disk, content: disk.content, saveState: "saved", error: null });
@@ -845,7 +877,7 @@ export class VaultWorkspaceController {
         });
       }
     } catch (error) {
-      this.patch({ saveState: "error", error: errorMessage(error) });
+      if (stillActive()) this.patch({ saveState: "error", error: errorMessage(error) });
     }
   }
 

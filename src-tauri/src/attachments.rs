@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 
 use crate::vault::{
     atomic_replace, portable_path, temporary_sibling, validate_relative_entry_path,
-    validate_relative_note_path, NoteDocument, SaveOutcome, VaultEngine, VaultError, INTERNAL_DIR,
+    validate_relative_note_path, NoteDocument, SaveOutcome, VaultEngine, VaultError,
 };
 
 const DEFAULT_ATTACHMENT_DIRECTORY: &str = "Attachments";
@@ -137,7 +137,7 @@ impl AttachmentStore {
     pub fn open(vault: VaultEngine) -> Result<Self, AttachmentError> {
         let store = Self { vault };
         let catalog = store.load_catalog()?;
-        store.ensure_safe_directory(Path::new(&catalog.directory))?;
+        validate_attachment_directory(&catalog.directory)?;
         Ok(store)
     }
 
@@ -227,7 +227,7 @@ impl AttachmentStore {
         if !source.is_file() {
             return Err(AttachmentError::SourceUnavailable);
         }
-        let internal_root = self.vault.root().join(INTERNAL_DIR);
+        let internal_root = self.vault.root().join(crate::vault::INTERNAL_DIR);
         if source.starts_with(&internal_root) {
             return Err(AttachmentError::OutsideAttachmentDirectory);
         }
@@ -593,7 +593,10 @@ impl AttachmentStore {
             .join(normalized)
             .canonicalize()
             .map_err(|_| AttachmentError::SourceUnavailable)?;
-        if !canonical.starts_with(self.vault.root()) || !canonical.is_file() {
+        if canonical != self.vault.root().join(normalized)
+            || !canonical.starts_with(self.vault.root())
+            || !canonical.is_file()
+        {
             return Err(AttachmentError::OutsideAttachmentDirectory);
         }
         Ok(canonical)
@@ -609,7 +612,10 @@ impl AttachmentStore {
             current.push(value);
             if current.exists() {
                 let canonical = current.canonicalize()?;
-                if !canonical.starts_with(self.vault.root()) || !canonical.is_dir() {
+                if canonical != current
+                    || !canonical.starts_with(self.vault.root())
+                    || !canonical.is_dir()
+                {
                     return Err(AttachmentError::OutsideAttachmentDirectory);
                 }
                 current = canonical;
@@ -680,8 +686,15 @@ impl AttachmentStore {
     ) -> Result<BTreeMap<String, CatalogEntry>, AttachmentError> {
         let mut entries = BTreeMap::new();
         for directory in self.known_directories(catalog)? {
+            if !self.vault.root().join(&directory).exists() {
+                continue;
+            }
             let root = self.ensure_safe_directory(&directory)?;
-            for entry in WalkDir::new(root).follow_links(false) {
+            for entry in WalkDir::new(root)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(crate::vault::visible_entry)
+            {
                 let entry = entry.map_err(|error| {
                     AttachmentError::Io(error.into_io_error().unwrap_or_else(|| {
                         std::io::Error::other("unable to enumerate attachments")
@@ -735,10 +748,7 @@ impl AttachmentStore {
     }
 
     fn catalog_path(&self) -> PathBuf {
-        self.vault
-            .root()
-            .join(INTERNAL_DIR)
-            .join("attachments.json")
+        self.vault.data().join("attachments.json")
     }
 
     fn load_catalog(&self) -> Result<AttachmentCatalog, AttachmentError> {

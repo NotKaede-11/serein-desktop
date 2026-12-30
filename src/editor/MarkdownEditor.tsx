@@ -1,9 +1,12 @@
+import {autocompletion} from "@codemirror/autocomplete";
+import {EditorSessionCache} from "./EditorSessionCache";
+export {EditorSessionCache} from "./EditorSessionCache";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
 import { searchKeymap } from "@codemirror/search";
-import { Compartment, EditorState } from "@codemirror/state";
+import { Annotation, Compartment, EditorState, StateEffect, Transaction } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 
 import type { AttachmentImport } from "../platform/vault";
 
@@ -11,6 +14,8 @@ interface MarkdownEditorProps {
   value: string;
   onChange: (value: string) => void;
   sessionKey?: string;
+  paths?:string[];
+  onWiki?:(target:string)=>void;
   sessionCache?: EditorSessionCache;
   onViewStateChange?: (state: { selection: { anchor: number; head: number }; scrollTop: number }) => void;
   onImportBytes?: (fileName: string, mediaType: string, bytes: number[]) => Promise<AttachmentImport>;
@@ -23,20 +28,9 @@ interface MarkdownEditorProps {
   tabWidth?: number;
 }
 
-interface CachedEditorSession {
-  state: EditorState;
-  scrollTop: number;
-}
-
-export class EditorSessionCache {
-  private readonly sessions = new Map<string, CachedEditorSession>();
-
-  get(key: string) { return this.sessions.get(key) ?? null; }
-  content(key: string) { return this.sessions.get(key)?.state.doc.toString() ?? null; }
-  set(key: string, state: EditorState, scrollTop: number) { this.sessions.set(key, { state, scrollTop }); }
-  delete(key: string) { this.sessions.delete(key); }
-  clear() { this.sessions.clear(); }
-}
+const externalSync = Annotation.define<boolean>();
+const normalize = (text: string) => text.replace(/\r\n?/g, "\n");
+const separator = (text: string) => text.includes("\r\n") ? "\r\n" : "\n";
 
 const writTheme = EditorView.theme(
   {
@@ -91,7 +85,7 @@ function insertMarkdown(view: EditorView, markdown: string) {
 export function MarkdownEditor({
   value,
   onChange,
-  sessionKey = "active-note",
+  sessionKey = "active-note", paths=[],onWiki,
   sessionCache,
   onViewStateChange,
   onImportBytes,
@@ -103,10 +97,13 @@ export function MarkdownEditor({
   showLineNumbers = false,
   tabWidth = 2,
 }: MarkdownEditorProps) {
+  const links=useRef({paths,onWiki});
+  links.current={paths,onWiki};
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
   const onViewStateChangeRef = useRef(onViewStateChange);
+  const eol = useRef(separator(value));
   const sessionKeyRef = useRef(sessionKey);
   const importBytesRef = useRef(onImportBytes);
   const importPathRef = useRef(onImportPath);
@@ -118,7 +115,7 @@ export function MarkdownEditor({
   const gutters = useRef(new Compartment());
   const indentation = useRef(new Compartment());
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     onChangeRef.current = onChange;
     onViewStateChangeRef.current = onViewStateChange;
     importBytesRef.current = onImportBytes;
@@ -169,12 +166,27 @@ export function MarkdownEditor({
     }
   }
 
-  useEffect(() => {
-    if (!hostRef.current) return;
-
-    const createState = (doc: string) => EditorState.create({
-      doc,
-      extensions: [
+  function extensions() {
+    return [
+        autocompletion({override:[ctx=>{
+          const match=ctx.matchBefore(/\[\[[^\]\n|#]*/);
+          if(!match)return null;
+          const query=match.text.slice(2).toLowerCase();
+          return {from:match.from+2,filter:false,options:links.current.paths.filter(p=>p.toLowerCase().includes(query)).slice(0,50).map(path=>{
+            const label=path.replace(/\.md$/i,"");
+            return {label,apply:label+(ctx.state.sliceDoc(ctx.pos,ctx.pos+2)==="]]"?"":"]]")};
+          })};
+        }]}),
+        EditorView.domEventHandlers({mousedown(event,view){
+          if(!event.ctrlKey)return false;
+          const pos=view.posAtCoords({x:event.clientX,y:event.clientY});
+          if(pos===null)return false;
+          const line=view.state.doc.lineAt(pos);
+          for(const hit of line.text.matchAll(/\[\[([^\]]+)\]\]/g)){
+            if(pos>=line.from+hit.index! && pos<line.from+hit.index!+hit[0].length){links.current.onWiki?.(hit[1]);return true}
+          }
+          return false;
+        }}),
         history(),
         markdown(),
         wrapping.current.of(wordWrap ? EditorView.lineWrapping : []),
@@ -183,9 +195,9 @@ export function MarkdownEditor({
         indentation.current.of(EditorState.tabSize.of(tabWidth)),
         keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
+          if (update.docChanged && !update.transactions.some(tr => tr.annotation(externalSync))) {
             try {
-              onChangeRef.current(update.state.doc.toString());
+              onChangeRef.current(update.state.doc.sliceString(0, undefined, eol.current));
             } catch (error) {
               insertionErrorRef.current = error;
             }
@@ -215,11 +227,22 @@ export function MarkdownEditor({
           },
         }),
         writTheme,
-      ],
-    });
+    ];
+  }
 
+  function createState(content: string, cached?: EditorState) {
+    if (!cached) return EditorState.create({doc:normalize(content), extensions:extensions()});
+    // Keep history and selection but replace all callbacks belonging to the prior mount.
+    return cached.update({
+      effects: StateEffect.reconfigure.of(extensions()),
+      annotations: [externalSync.of(true), Transaction.addToHistory.of(false)],
+    }).state;
+  }
+
+  useLayoutEffect(() => {
+    if (!hostRef.current) return;
     const cached = sessionCache?.get(sessionKeyRef.current);
-    const view = new EditorView({ state: cached?.state ?? createState(value), parent: hostRef.current });
+    const view = new EditorView({ state: createState(value, cached?.state), parent: hostRef.current });
     viewRef.current = view;
     if (cached) view.scrollDOM.scrollTop = cached.scrollTop;
     const handleScroll = () => {
@@ -252,21 +275,25 @@ export function MarkdownEditor({
     });
   }, [showLineNumbers, spellcheck, tabWidth, wordWrap]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const view = viewRef.current;
-    if (!view || sessionKeyRef.current === sessionKey) return;
-    sessionCache?.set(sessionKeyRef.current, view.state, view.scrollDOM.scrollTop);
-    sessionKeyRef.current = sessionKey;
-    const cached = sessionCache?.get(sessionKey);
-    if (cached) {
-      view.setState(cached.state);
-      window.requestAnimationFrame(() => { view.scrollDOM.scrollTop = cached.scrollTop; });
-    } else {
-      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value } });
-      view.dispatch({ selection: { anchor: 0 } });
-      view.scrollDOM.scrollTop = 0;
+    if (!view) return;
+    if (sessionKeyRef.current !== sessionKey) {
+      sessionCache?.set(sessionKeyRef.current, view.state, view.scrollDOM.scrollTop);
+      sessionKeyRef.current = sessionKey;
+      eol.current = separator(value);
+      const cached = sessionCache?.get(sessionKey);
+      view.setState(createState(value, cached?.state));
+      view.scrollDOM.scrollTop = cached?.scrollTop ?? 0;
     }
-  }, [sessionCache, sessionKey]);
+    if (value.includes("\n")) eol.current = separator(value);
+    const doc = normalize(value);
+    if (view.state.doc.toString() === doc) return;
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: doc },
+      annotations: [externalSync.of(true), Transaction.addToHistory.of(false)],
+    });
+  }, [sessionCache, sessionKey, value]);
 
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -286,6 +313,7 @@ export function MarkdownEditor({
         if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) return;
         void importPaths(event.payload.paths, view);
       });
+      if(!current) unlisten();
     }).catch((error) => {
       attachmentErrorRef.current?.(`Native file drop is unavailable: ${errorMessage(error)}`);
     });
@@ -295,14 +323,6 @@ export function MarkdownEditor({
     };
   }, []);
 
-  useEffect(() => {
-    const view = viewRef.current;
-    if (!view || view.state.doc.toString() === value) return;
-
-    view.dispatch({
-      changes: { from: 0, to: view.state.doc.length, insert: value },
-    });
-  }, [value]);
 
   return <div ref={hostRef} className="markdown-editor" aria-label="Markdown editor" />;
 }

@@ -1,5 +1,6 @@
+import {useSnippets,safeCss} from "./settings/snippets";
 import {
-  AlertTriangle, CalendarDays, CheckSquare, ChevronDown, ChevronRight, File, FileClock,
+  Link2, AlertTriangle, CalendarDays, CheckSquare, ChevronDown, ChevronRight, File, FileClock,
   ArchiveRestore, Copy, FilePlus2, FileText, Folder, FolderInput, FolderPlus, GitCompare, History,
   Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Paperclip, Pencil, Pin, RefreshCw, RotateCcw, Search, Settings,
   Share2, ShieldCheck, Trash2, X,
@@ -13,8 +14,14 @@ import {
   CommandRegistry, commandDefinitions, commandForShortcut, createDefaultShortcutBindings,
   eventToShortcut, type ShortcutBindings,
 } from "./commands/commandRegistry";
-import { EditorSessionCache, MarkdownEditor } from "./editor/MarkdownEditor";
-import { createBrowserDemoVault } from "./platform/browserDemoVault";
+import { EditorSessionCache } from "./editor/EditorSessionCache";
+import {connections,linkIndex,dateKey,safePath} from "./knowledge";
+import type {Knowledge} from "./platform/vault";
+import type {Panel} from "./NotebookPanel";
+const MarkdownEditor=lazy(()=>import("./editor/MarkdownEditor").then(m=>({default:m.MarkdownEditor})));
+const NotebookPanel=lazy(()=>import("./NotebookPanel"));
+const Graph=lazy(()=>import("./Graph"));
+
 import {
   nativeVault, type AttachmentInventoryEntry, type AttachmentIssue, type AttachmentSettings,
   type IndexSummary, type NoteEntry, type RecoverySettings, type SearchResult, type TrashItem,
@@ -22,7 +29,13 @@ import {
 } from "./platform/vault";
 import type { NoteConflict } from "./vault/VaultWorkspaceController";
 import { useVaultWorkspace } from "./vault/useVaultWorkspace";
-import { SettingsDialog } from "./settings/SettingsDialog";
+import {lazy,Suspense} from "react";
+import {cx,formatBytes,formatTimestamp} from "./format";
+import type {SearchIndexState} from "./SearchPanel";
+const SettingsDialog=lazy(()=>import("./settings/SettingsDialog").then(m=>({default:m.SettingsDialog})));
+const SearchPanel=lazy(()=>import("./SearchPanel"));
+const TrashWorkspace=lazy(()=>import("./Recovery").then(m=>({default:m.TrashWorkspace})));
+const VersionHistoryPanel=lazy(()=>import("./Recovery").then(m=>({default:m.VersionHistoryPanel})));
 import {
   createDefaultApplicationSettings, exportApplicationSettings, importApplicationSettings,
   migrateApplicationSettings, resetAppearance, type ApplicationSettings,
@@ -44,7 +57,7 @@ const emptySession: WorkspaceSession = {
   undoDepthByNote: {}, dirtyNoteIds: [],
 };
 const nativeRuntime = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-const defaultPort = nativeRuntime ? nativeVault : createBrowserDemoVault();
+const defaultPort = nativeVault;
 
 type ResolvedTheme = "dark" | "light";
 
@@ -74,24 +87,18 @@ function useSystemTheme(): ResolvedTheme {
 type ExplorerAction = "note" | "folder" | "rename" | "move" | "trash";
 type ExplorerEntry = { kind: "note" | "folder"; path: string };
 
-function cx(...names: Array<string | false | undefined>) {
-  return names.filter(Boolean).join(" ");
-}
+
 function noteTitle(path: string | null) {
   return path ? (path.split("/").at(-1)?.replace(/\.md$/i, "") ?? path) : "No note open";
 }
 function parentPath(path: string | null) {
   return path?.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "Vault root";
 }
-function formatBytes(bytes: number) {
-  return bytes < 1024 ? String(bytes) + " B" : (bytes / 1024).toFixed(1) + " KB";
-}
+
 function displayPath(path: string | null) {
-  return path?.replace(/^\\\\\?\\/, "") ?? "Opening synthetic vault…";
+  return path?.replace(/^\\\\\?\\/, "") ?? "Opening vault…";
 }
-function formatTimestamp(value: number) {
-  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(value);
-}
+
 
 function pathName(path: string) {
   return path.split("/").at(-1) ?? path;
@@ -108,20 +115,23 @@ function vaultParentPath(path: string) {
 
 function Ribbon(props: {
   activeView: "notes" | "trash"; settingsOpen: boolean; searchOpen: boolean;
-  hiddenItems: string[];
+  open:(view:Panel|"Graph")=>void;panel:Panel|null;
+  hiddenItems: string[]; onChoose?:()=>void;
   onFiles: () => void; onTrash: () => void; onSettingsToggle: () => void; onSearchToggle: () => void;
 }) {
   const actions = [
     ["files", FileText, "Files", false, props.onFiles, props.activeView === "notes" && !props.searchOpen],
     ["search", Search, "Search", false, props.onSearchToggle],
     ["trash", Trash2, "Open Trash", false, props.onTrash, props.activeView === "trash"],
-    ["tasks", CheckSquare, "Tasks — Phase 2", true],
-    ["calendar", CalendarDays, "Calendar — Phase 2", true],
-    ["graph", Share2, "Graph — Phase 3", true],
+    ["backlinks", Link2, "Backlinks", false,()=>props.open("Backlinks"),props.panel==="Backlinks"],
+    ["tasks", CheckSquare, "Tasks", false,()=>props.open("Tasks"),props.panel==="Tasks"],
+    ["calendar", CalendarDays, "Calendar", false,()=>props.open("Calendar"),props.panel==="Calendar"],
+    ["graph", Share2, "Graph", false,()=>props.open("Graph")],
   ] as const;
   return (
     <nav className="ribbon" aria-label="Primary tools">
       <div className="ribbon-actions">
+        {props.onChoose && <button type="button" className="icon-button" onClick={props.onChoose} title="Open folder" aria-label="Open folder"><FolderInput/></button>}
         {actions.filter(([id]) => !props.hiddenItems.includes(id)).map(([, Icon, label, disabled, onClick, selected], index) => (
           <button className={cx("icon-button", (selected || index === 1 && props.searchOpen) && "is-active")} aria-label={label}
             aria-pressed={index === 1 ? props.searchOpen : undefined} disabled={disabled} onClick={onClick} title={label} key={label} type="button">
@@ -134,91 +144,6 @@ function Ribbon(props: {
         <Settings aria-hidden="true" />
       </button>
     </nav>
-  );
-}
-
-type SearchIndexState =
-  | { phase: "waiting" | "indexing"; summary: null; error: null }
-  | { phase: "ready"; summary: IndexSummary; error: null }
-  | { phase: "error"; summary: null; error: string };
-
-function SearchPanel(props: {
-  indexState: SearchIndexState;
-  onClose: () => void;
-  onOpen: (path: string) => Promise<void>;
-  onRebuild: () => Promise<void>;
-  port: VaultPort;
-  root: string;
-}) {
-  const [query, setQuery] = useState("");
-  const [results, setResults] = useState<SearchResult[]>([]);
-  const [searching, setSearching] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => inputRef.current?.focus(), []);
-  useEffect(() => {
-    const trimmed = query.trim();
-    if (!trimmed) {
-      setResults([]); setSearching(false); setError(null); return;
-    }
-    let current = true;
-    const timer = window.setTimeout(() => {
-      setSearching(true); setError(null);
-      void props.port.search(props.root, trimmed, 75).then((matches) => {
-        if (current) setResults(matches);
-      }).catch((caught) => {
-        if (current) setError(caught instanceof Error ? caught.message : String(caught));
-      }).finally(() => { if (current) setSearching(false); });
-    }, 140);
-    return () => { current = false; window.clearTimeout(timer); };
-  }, [props.indexState.phase, props.port, props.root, query]);
-
-  async function openResult(path: string) {
-    await props.onOpen(path);
-  }
-
-  const indexedCount = props.indexState.phase === "ready" ? props.indexState.summary.indexedNotes : 0;
-  const panelError = error ?? (props.indexState.phase === "error" ? props.indexState.error : null);
-  return (
-    <aside className="search-panel" aria-label="Vault search">
-      <header className="search-header">
-        <div><h2>Search vault</h2><p>Find text, paths, headings, tags, tasks, and attachment names.</p></div>
-        <div className="search-header-actions">
-          <button className="icon-button" aria-label="Rebuild search index" disabled={props.indexState.phase === "indexing"}
-            onClick={() => void props.onRebuild()} title="Rebuild disposable index" type="button"><RefreshCw /></button>
-          <button className="icon-button" aria-label="Close search" onClick={props.onClose} type="button"><X /></button>
-        </div>
-      </header>
-      <div className="search-field-wrap"><Search aria-hidden="true" />
-        <input ref={inputRef} aria-label="Search vault" onChange={(event) => setQuery(event.target.value)}
-          placeholder="Search all Markdown notes…" type="search" value={query} />
-        <kbd>Ctrl Shift F</kbd>
-      </div>
-      <div className="search-status" aria-live="polite">
-        <span>{props.indexState.phase === "indexing" ? "Updating search index in the background…" :
-          props.indexState.phase === "error" ? "Search index needs attention" :
-            `${indexedCount.toLocaleString()} ${indexedCount === 1 ? "note" : "notes"} indexed`}</span>
-        {query.trim() && !panelError ? <span>{searching ? "Searching…" : `${results.length} ${results.length === 1 ? "result" : "results"}`}</span> : null}
-      </div>
-      <div className="search-results" aria-label="Search results">
-        {panelError ? <div className="search-message search-error" role="alert">
-          <strong>Search could not finish.</strong><span>{panelError}</span></div> : null}
-        {!panelError && !query.trim() ? <div className="search-message"><Search aria-hidden="true" />
-          <strong>Search the whole synthetic vault</strong><span>Your Markdown stays authoritative; this index can be deleted and rebuilt at any time.</span></div> : null}
-        {!panelError && query.trim() && !searching && !results.length ? <div className="search-message">
-          <strong>No matches</strong><span>Try a filename, phrase, tag, task, or attachment name.</span></div> : null}
-        {!panelError ? results.map((result) => (
-          <button className="search-result" aria-label={`${result.title} — ${result.relativePath}`}
-            onClick={() => void openResult(result.relativePath)} key={result.relativePath} type="button">
-            <span className="search-result-heading"><strong>{result.title}</strong><span>{result.relativePath}</span></span>
-            <span className="search-result-snippet">{result.snippet.map((span, index) => span.matched
-              ? <mark role="mark" key={index}>{span.text}</mark>
-              : <span key={index}>{span.text}</span>)}</span>
-          </button>
-        )) : null}
-      </div>
-    </aside>
   );
 }
 
@@ -245,6 +170,7 @@ function NoteRow(props: {
 }
 
 function Explorer(props: {
+  vaultName: string;
   activePath: string | null; folders: Array<{ relativePath: string; name: string }>; notes: NoteEntry[];
   onCreateFolder: (path: string) => Promise<void>; onCreateNote: (path: string) => Promise<void>;
   onMove: (from: string, to: string) => Promise<void>; onOpen: (path: string) => Promise<void>;
@@ -335,7 +261,18 @@ function Explorer(props: {
     } catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); }
     finally { setBusy(false); }
   }
-  const rootNotes = props.notes.filter((note) => !note.relativePath.includes("/"));
+  const [limits,setLimits]=useState<Record<string,number>>({});
+  const groups=useMemo(()=>{
+    const map=new Map<string,NoteEntry[]>();
+    for(const note of props.notes){
+      const key=vaultParentPath(note.relativePath);
+      const bucket=map.get(key) ?? [];
+      bucket.push(note); map.set(key,bucket);
+    }
+    return map;
+  },[props.notes]);
+  const rootNotes=groups.get("")??[];
+  const more=(key:string, count:number)=> count>(limits[key]??100) && <button className="tree-row" onClick={()=>setLimits(l=>({...l,[key]:(l[key]??100)+100}))}>Show more · {count-(limits[key]??100)} remaining</button>;
   const rowProps = {
     activePath: props.activePath, onOpen: props.onOpen, onPromote: props.onPromote,
     onContext: openMenu, onDragStart: startDrag, onDragEnd: () => { setDragging(null); setDropTarget(null); },
@@ -344,9 +281,9 @@ function Explorer(props: {
     <section className="explorer-section" aria-label="Vault explorer">
       <div className={cx("section-heading", "vault-heading", dropTarget === "" && "is-drop-target")}
         onDragLeave={() => setDropTarget(null)} onDragOver={(event) => { if (dragging) { event.preventDefault(); setDropTarget(""); } }}
-        onDrop={(event) => { event.preventDefault(); void dropInto(""); }}><span>Synthetic Vault</span><ChevronDown size={14} />
+        onDrop={(event) => { event.preventDefault(); void dropInto(""); }}><span>{props.vaultName}</span><ChevronDown size={14} />
         <span className="explorer-heading-actions">
-          <button className="plain-icon" aria-label="Create note" onClick={() => beginCreate("note", "Notes")} title="Create note" type="button"><FilePlus2 /></button>
+          <button className="plain-icon" aria-label="Create note" onClick={() => beginCreate("note", props.folders.some(f=>f.relativePath==="Notes")?"Notes":"")} title="Create note" type="button"><FilePlus2 /></button>
           <button className="plain-icon" aria-label="Create folder" onClick={() => beginCreate("folder")} title="Create folder" type="button"><FolderPlus /></button>
         </span>
       </div>
@@ -362,9 +299,10 @@ function Explorer(props: {
       ) : null}
       {!action && error ? <p className="explorer-inline-error" role="alert">{error}</p> : null}
       <div className="folder-tree">
-        {rootNotes.map((note) => <NoteRow {...rowProps} note={note} key={note.relativePath} />)}
+        {rootNotes.slice(0,limits[""]??100).map((note) => <NoteRow {...rowProps} note={note} key={note.relativePath} />)}
+        {more("",rootNotes.length)}
         {props.folders.map((folder) => {
-          const nested = props.notes.filter((note) => parentPath(note.relativePath) === folder.relativePath);
+          const nested = groups.get(folder.relativePath)??[];
           const depth = folder.relativePath.split("/").length - 1;
           const entry: ExplorerEntry = { kind: "folder", path: folder.relativePath };
           return (
@@ -376,7 +314,8 @@ function Explorer(props: {
                 style={{ paddingInlineStart: String(12 + depth * 18) + "px" }} type="button">
                 <ChevronDown size={12} /><Folder size={15} /><span className="tree-label">{folder.name}</span><span className="tree-count">{nested.length}</span>
               </button>
-              {nested.map((note) => <NoteRow {...rowProps} depth={depth + 1} note={note} key={note.relativePath} />)}
+              {nested.slice(0,limits[folder.relativePath]??100).map((note) => <NoteRow {...rowProps} depth={depth + 1} note={note} key={note.relativePath} />)}
+              {more(folder.relativePath,nested.length)}
             </div>
           );
         })}
@@ -427,7 +366,7 @@ function NoteList(props: { activePath: string | null; notes: NoteEntry[]; onOpen
   );
 }
 
-function FileDetails(props: { activePath: string | null; note?: NoteEntry; root: string | null }) {
+function FileDetails(props: {words:number;tasks:number;links:()=>void; activePath: string | null; note?: NoteEntry; root: string | null }) {
   return (
     <aside className="context-rail" aria-label="Note context">
       <section className="file-details"><div className="section-heading"><span>File details</span></div>
@@ -437,8 +376,8 @@ function FileDetails(props: { activePath: string | null; note?: NoteEntry; root:
           <div><dt>Modified</dt><dd>{props.note ? new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(props.note.modifiedMs) : "—"}</dd></div>
         </dl><p className="vault-location" title={displayPath(props.root)}>{displayPath(props.root)}</p>
       </section>
-      <section className="deferred-panel"><strong>Core milestone</strong>
-        <p>Calendar, tasks, backlinks, and graph stay deferred while local editing is being proven.</p></section>
+      <div className="note-insight"><strong>In this note</strong><p>{props.words} words · {props.tasks} open tasks</p>
+        <button className="note-link" onClick={props.links}><Link2 size={15}/> View backlinks</button></div>
     </aside>
   );
 }
@@ -462,17 +401,18 @@ function LazyAttachmentImage(props: { alt: string; path: string; port: VaultPort
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let current = true;
+    let objectUrl="";
     void props.port.attachmentPreviewUrl(props.root, props.path).then((url) => {
-      if (current) setSource(url);
+      if (current) { objectUrl=url; setSource(url); } else if(url.startsWith("blob:")) URL.revokeObjectURL(url);
     }).catch(() => { if (current) setFailed(true); });
-    return () => { current = false; };
+    return () => { current = false; if(objectUrl.startsWith("blob:")) URL.revokeObjectURL(objectUrl); };
   }, [props.path, props.port, props.root]);
   if (failed) return <span className="attachment-preview-failed"><Paperclip />Preview unavailable · {props.path}</span>;
   if (!source) return <span className="attachment-preview-loading" role="status">Loading image preview…</span>;
   return <figure className="attachment-preview"><img alt={props.alt} decoding="async" loading="lazy" src={source} /><figcaption>{props.path}</figcaption></figure>;
 }
 
-function RenderedPreview({ markdown, notePath, port, root }: { markdown: string; notePath: string; port: VaultPort; root: string }) {
+function RenderedPreview({ markdown, notePath, port, root, onLink }: {onLink:(s:string)=>void; markdown: string; notePath: string; port: VaultPort; root: string }) {
   return (
     <article className="rendered-preview" aria-label="Rendered preview">
       {markdown.split(/\r?\n/).map((line, index) => {
@@ -489,7 +429,7 @@ function RenderedPreview({ markdown, notePath, port, root }: { markdown: string;
         const task = line.match(/^\s*- \[([ xX])\]\s+(.*)$/);
         if (task) return <label className="preview-task" key={index}><input checked={task[1].toLowerCase() === "x"} readOnly type="checkbox" /><span>{task[2]}</span></label>;
         if (/^---+$/.test(line)) return <hr key={index} />;
-        return <p key={index}>{line}</p>;
+        return <p key={index}>{line.split(/(\[\[[^\]]+\]\])/g).map((part,i)=>i%2===0?part:<button key={i} className="wiki" onClick={()=>onLink(part.slice(2,-2))}>{part.slice(2,-2).split("|").at(-1)}</button>)}</p>;
       })}
     </article>
   );
@@ -540,77 +480,6 @@ function ConfirmationDialog(props: { title: string; detail: string; confirmLabel
   </section></div>;
 }
 
-function TrashWorkspace(props: {
-  items: TrashItem[]; activity: { phase: string; message: string };
-  onDelete: (items: TrashItem[]) => void; onEmpty: () => void;
-  onRefresh: () => Promise<TrashItem[]>; onRestore: (ids: string[], policy: TrashRestorePolicy) => Promise<unknown>;
-}) {
-  const [selected, setSelected] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => setSelected((ids) => ids.filter((id) => props.items.some((item) => item.id === id))), [props.items]);
-  const chosen = props.items.filter((item) => selected.includes(item.id));
-  async function restore(policy: TrashRestorePolicy) {
-    if (!selected.length) return;
-    setBusy(true); setError(null);
-    try { await props.onRestore(selected, policy); setSelected([]); }
-    catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); }
-    finally { setBusy(false); }
-  }
-  return <section className="trash-workspace" aria-labelledby="trash-heading">
-    <header className="trash-header"><div><h1 id="trash-heading">Trash</h1><p>Deleted notes and folders stay recoverable inside this vault.</p></div>
-      <div className="trash-header-actions"><button aria-label="Refresh Trash" disabled={busy} onClick={() => void props.onRefresh()} type="button"><RefreshCw />Refresh</button>
-        <button className="destructive-quiet" disabled={!props.items.length || busy} onClick={props.onEmpty} type="button">Empty Trash</button></div></header>
-    <div className="trash-toolbar"><label><input checked={props.items.length > 0 && selected.length === props.items.length}
-      onChange={(event) => setSelected(event.target.checked ? props.items.map((item) => item.id) : [])} type="checkbox" />Select all</label>
-      <span>{selected.length ? `${selected.length} selected` : `${props.items.length} ${props.items.length === 1 ? "item" : "items"}`}</span>
-      <div><button disabled={!selected.length || busy} onClick={() => void restore("original")} type="button"><ArchiveRestore />Restore</button>
-        <button disabled={!selected.length || busy} onClick={() => void restore("alternate")} title="Use a collision-safe name if the original path is occupied" type="button">Restore safely elsewhere</button>
-        <button className="destructive-quiet" disabled={!selected.length || busy} onClick={() => props.onDelete(chosen)} type="button"><Trash2 />Delete permanently</button></div></div>
-    {error ? <div className="trash-error" role="alert"><strong>Trash operation could not finish.</strong><span>{error}</span></div> : null}
-    <div className="trash-list" aria-label="Deleted items">
-      {props.items.map((item) => <label className={cx("trash-row", selected.includes(item.id) && "is-selected")} key={item.id}>
-        <input checked={selected.includes(item.id)} onChange={(event) => setSelected((ids) => event.target.checked ? [...ids, item.id] : ids.filter((id) => id !== item.id))} type="checkbox" />
-        <span className="trash-kind">{item.kind === "folder" ? <Folder /> : <FileText />}</span>
-        <span className="trash-identity"><strong>{item.originalPath.split("/").at(-1)}</strong><small>{item.originalPath}</small></span>
-        <span className="trash-meta"><time>{formatTimestamp(item.deletedMs)}</time><small>{item.kind} · {formatBytes(item.byteLength)}</small></span>
-      </label>)}
-      {!props.items.length ? <div className="trash-empty"><ArchiveRestore /><strong>Trash is empty</strong><span>Items deleted from Files will appear here and remain recoverable.</span></div> : null}
-    </div>
-    {props.activity.message ? <footer className={cx("trash-activity", "phase-" + props.activity.phase)} aria-live="polite"><ShieldCheck />{props.activity.message}</footer> : null}
-  </section>;
-}
-
-function VersionHistoryPanel(props: {
-  comparison: VersionComparison | null; preview: VersionPreview | null; versions: VersionSnapshot[];
-  onClose: () => void; onCompare: (id: string) => Promise<unknown>; onPreview: (id: string) => Promise<unknown>;
-  onRestore: (id: string, mode: "replaceCurrent" | "copy") => Promise<unknown>;
-}) {
-  const [selected, setSelected] = useState<string | null>(props.versions[0]?.id ?? null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => { if (!selected && props.versions[0]) setSelected(props.versions[0].id); }, [props.versions, selected]);
-  async function act(operation: () => Promise<unknown>) { setBusy(true); setError(null); try { await operation(); } catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); } finally { setBusy(false); } }
-  return <aside className="history-panel" aria-label="Version history">
-    <header><div><h2>Version history</h2><p>Preview or restore an earlier Markdown snapshot.</p></div><button className="icon-button" aria-label="Close version history" onClick={props.onClose} type="button"><X /></button></header>
-    <div className="history-list">
-      {props.versions.map((version) => <button className={cx("history-row", selected === version.id && "is-selected")} onClick={() => { setSelected(version.id); void act(() => props.onPreview(version.id)); }} key={version.id} type="button">
-        <History /><span><strong>{formatTimestamp(version.createdMs)}</strong><small>{version.reason.replace(/([A-Z])/g, " $1").toLowerCase()} · {formatBytes(version.byteLength)}</small></span></button>)}
-      {!props.versions.length ? <div className="history-empty"><History /><strong>No versions yet</strong><span>Serein creates snapshots at sensible intervals and before risky replacements.</span></div> : null}
-    </div>
-    {selected ? <div className="history-actions"><button disabled={busy} onClick={() => void act(() => props.onPreview(selected))} type="button">Preview</button>
-      <button disabled={busy} onClick={() => void act(() => props.onCompare(selected))} type="button"><GitCompare />Compare</button>
-      <button disabled={busy} onClick={() => void act(() => props.onRestore(selected, "copy"))} type="button"><Copy />Restore as Copy</button>
-      <button className="primary-action" disabled={busy} onClick={() => void act(() => props.onRestore(selected, "replaceCurrent"))} type="button"><ArchiveRestore />Restore</button></div> : null}
-    {error ? <p className="history-error" role="alert">{error}</p> : null}
-    <div className="history-preview">
-      {props.comparison ? <><div className="comparison-summary"><span>+{props.comparison.addedLines} current</span><span>−{props.comparison.removedLines} from snapshot</span></div>
-        <div className="comparison-columns"><label><span>Snapshot</span><textarea readOnly value={props.comparison.snapshotContent} /></label><label><span>Current</span><textarea readOnly value={props.comparison.currentContent} /></label></div></>
-        : props.preview ? <><span>Snapshot preview</span><pre>{props.preview.content}</pre></> : <div className="history-preview-placeholder">Select a version to inspect its exact Markdown.</div>}
-    </div>
-  </aside>;
-}
-
 function InactiveEditorGroup(props: { groupId: EditorGroupId; path: string | null; content: string | null; onActivate: () => void }) {
   return <button className="inactive-editor-group" aria-label={`Activate ${props.groupId} editor group`}
     onClick={props.onActivate} type="button">
@@ -643,13 +512,16 @@ export default function App({ vaultPort = defaultPort, runtimeLabel }: { vaultPo
   const [launcher, setLauncher] = useState<"quick" | "commands" | null>(null);
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; groupId: EditorGroupId; path: string } | null>(null);
   const previousSearchFocus = useRef<HTMLElement | null>(null);
-  const editorCache = useRef(new EditorSessionCache());
+  const [editorCache]=useState(()=>({current:new EditorSessionCache()}));
   const settingsWriteChain = useRef<Promise<void>>(Promise.resolve());
   const sessionWriteChain = useRef<Promise<void>>(Promise.resolve());
   const registry = useMemo(() => new CommandRegistry(commandDefinitions), []);
-  const startupRoot = !settingsReady || applicationSettings.startup.behavior === "vault-chooser" && !startupOverride
-    ? undefined
-    : startupOverride ? null : applicationSettings.startup.lastVaultRoot;
+  // Startup preferences can change while editing. Only initialize the controller once per mount.
+  const initialRoot=useRef<string|null|undefined>(undefined);
+  if(settingsReady && initialRoot.current===undefined && (startupOverride || applicationSettings.startup.behavior!=="vault-chooser")){
+    initialRoot.current=startupOverride?null:applicationSettings.startup.lastVaultRoot;
+  }
+  const startupRoot=initialRoot.current;
   const { state, controller } = useVaultWorkspace(vaultPort, applicationSettings.editor.autosaveDebounceMs, startupRoot);
   const commandBindings = applicationSettings.shortcuts;
   const debounceMs = applicationSettings.editor.autosaveDebounceMs;
@@ -780,22 +652,116 @@ export default function App({ vaultPort = defaultPort, runtimeLabel }: { vaultPo
   const editorMode: EditorMode = activeViewSession?.mode ?? "editor";
   const showSource = editorMode === "editor" || editorMode === "split";
   const showPreview = editorMode === "preview" || editorMode === "split";
-  const showContext = workspace.layout.panels.context.visible || contextOpen;
+  const [panel,setPanel]=useState<Panel|null>(null);
+  const [graph,setGraph]=useState(false);
+  const [data,setData]=useState<Knowledge>({});
+  const [epoch,refresh]=useState(0);
+  useEffect(()=>{editorCache.current.retain(Object.keys(noteSessions.sessions))},[noteSessions.sessions,editorCache]);
+  const paths=useMemo(()=>state.notes.map(n=>n.relativePath),[state.notes]);
+  const resolve=useMemo(()=>linkIndex(state.notes),[state.notes]);
+  const edges=useMemo(()=>connections(data,resolve),[data,resolve]);
+  const showContext = !!panel || workspace.layout.panels.context.visible || contextOpen;
+  const dailyFolder=applicationSettings.advanced.dailyFolder;
+  useEffect(()=>{
+    if(!state.root || (!graph&&!panel) || !vaultPort.knowledge || indexState.phase!=="ready")return;
+    let live=true;
+    const root=state.root;
+    const read=vaultPort.knowledge;
+    const timer=setTimeout(()=>{
+      void vaultPort.syncSearchIndex(root).then(()=>read.call(vaultPort,root)).then(next=>{if(live)setData(next)}).catch(e=>{if(live)setSettingsWarning(String(e))});
+    },80);
+    return ()=>{live=false;clearTimeout(timer)};
+  },[epoch,indexState.phase,panel,graph,state.root,state.notes,state.document?.revision,vaultPort]);
+  function selectPanel(mode:Panel){
+    setActiveView("notes");closeSearch(false);setPanel(previous=>previous===mode?null:mode);
+  }
+  async function follow(target:string,day?:string){
+    try{
+      const name=target.split(/[|#]/)[0].trim();
+      const path=resolve(name,day?"":state.activePath??"");
+      setActiveView("notes");
+      if(path){await openWorkspaceNote(path);return}
+      if(path===null)throw Error("Multiple notes match. Use a folder-qualified link.");
+      const next=name.replace(/\.md$/i,"")+".md";
+      if(!name || !safePath(next))throw Error("Use a relative note name inside this vault.");
+      if(!day && !window.confirm("Create "+next+"?"))return;
+      let parent="";
+      for(const part of next.split("/").slice(0,-1)){
+        parent=parent?parent+"/"+part:part;
+        if(!state.folders.some(f=>f.relativePath===parent))await controller.createFolder(parent);
+      }
+      await controller.createNote(next,day?applicationSettings.advanced.dailyTemplate.replaceAll("{{date}}",day):undefined);
+      setNoteSessions(current=>openTab(current,next));
+    }catch(e){setSettingsWarning(String(e))}
+  }
+  const daily=(day:string)=>follow(dailyFolder+"/"+day,day);
   const activeEntry = state.notes.find((note) => note.relativePath === state.activePath);
-  const badge = runtimeLabel ?? (nativeRuntime ? "Native synthetic vault" : "Browser preview · memory only");
+  const vaultName=nativeRuntime?displayPath(state.root).split("\\").at(-1)??"Vault":"Demo vault";
+  const [choosing,setChoosing]=useState(false);
+  const [busyOpening,setBusyOpening]=useState(false);
+  async function switchVault(local:boolean | null){
+    setBusyOpening(true);
+    try {
+      if(state.document && ["unsaved","saving"].includes(state.saveState)) await controller.saveNow();
+      const snapshot=controller.getSnapshot();
+      if(snapshot.document && snapshot.saveState!=="saved") throw Error("Resolve the current save before switching folders.");
+      const root=local===null?(await vaultPort.createTestVault()).root:await vaultPort.chooseVault?.(local);
+      if(!root)return;
+      await settingsWriteChain.current.catch(()=>undefined);
+      await vaultPort.saveApplicationSettings({...applicationSettings,startup:{...applicationSettings.startup,behavior:"last-session",lastVaultRoot:root}});
+      window.location.reload();
+    }catch(error){setSettingsWarning(String(error));setChoosing(false)}
+    finally{setBusyOpening(false)}
+  }
+  const badge=runtimeLabel??(nativeRuntime?"Local":"");
+  const [banner,setBanner]=useState(true);
+  useEffect(()=>{
+    if(!nativeRuntime)return;
+    let live=true;
+    let remove:(()=>void)|undefined;
+    void import("@tauri-apps/api/window").then(async({getCurrentWindow})=>{
+      if(!live)return;
+      const app=getCurrentWindow();
+      remove=await app.onCloseRequested(async event=>{
+        event.preventDefault();
+        try{
+          await settingsWriteChain.current;
+          await sessionWriteChain.current;
+          if (!await controller.prepareClose()) {
+            setSettingsWarning("Resolve the pending file change before closing.");return;
+          }
+          await app.destroy();
+        }catch(error){setSettingsWarning(String(error))}
+      });
+      if(!live)remove();
+    });
+    return ()=>{live=false;remove?.()};
+  },[controller]);
+  const {enabledSnippets,safeMode,customCss}=applicationSettings.advanced;
+  const snippets=useSnippets(settingsOpen||(!safeMode&&enabledSnippets.length>0));
+  const disableSnippets=()=>setApplicationSettings(prev=>({...prev,advanced:{...prev.advanced,safeMode:true}}));
+  useEffect(()=>{
+    const emergency=(e:KeyboardEvent)=>{
+      if(e.ctrlKey&&e.altKey&&e.shiftKey&&e.code==="KeyS"){
+        e.preventDefault();e.stopImmediatePropagation();disableSnippets();
+      }
+    };
+    window.addEventListener("keydown",emergency,true);
+    return ()=>window.removeEventListener("keydown",emergency,true);
+  },[]);
   const resolvedTheme = applicationSettings.appearance.theme === "system" ? systemTheme : applicationSettings.appearance.theme;
   const appearanceStyle = {
-    "--accent": applicationSettings.appearance.accentColor,
-    "--font-ui": applicationSettings.appearance.uiFont,
-    "--font-editor": applicationSettings.appearance.editorFont,
-    "--font-preview": applicationSettings.appearance.previewFont,
-    "--ui-font-size": `${applicationSettings.appearance.uiFontSize * applicationSettings.appearance.uiScale}px`,
-    "--editor-font-size": `${applicationSettings.appearance.editorFontSize}px`,
-    "--preview-font-size": `${applicationSettings.appearance.previewFontSize}px`,
-    "--editor-line-height": String(applicationSettings.appearance.lineHeight),
-    "--icon-size": `${applicationSettings.appearance.iconSize * applicationSettings.appearance.uiScale}px`,
-    "--editor-content-width": `${applicationSettings.appearance.editorContentWidth}px`,
-    "--ribbon-width": `${44 * applicationSettings.appearance.uiScale}px`,
+    "--base-accent": applicationSettings.appearance.accentColor,
+    "--base-font-ui": applicationSettings.appearance.uiFont,
+    "--base-font-editor": applicationSettings.appearance.editorFont,
+    "--base-font-preview": applicationSettings.appearance.previewFont,
+    "--base-ui-font-size": `${applicationSettings.appearance.uiFontSize * applicationSettings.appearance.uiScale}px`,
+    "--base-editor-font-size": `${applicationSettings.appearance.editorFontSize}px`,
+    "--base-preview-font-size": `${applicationSettings.appearance.previewFontSize}px`,
+    "--base-editor-line-height": String(applicationSettings.appearance.lineHeight),
+    "--base-icon-size": `${applicationSettings.appearance.iconSize * applicationSettings.appearance.uiScale}px`,
+    "--base-editor-content-width": `${applicationSettings.appearance.editorContentWidth}px`,
+    "--base-ribbon-width": `${44 * applicationSettings.appearance.uiScale}px`,
   } as CSSProperties;
   const workspaceColumns = activeView === "trash"
     ? [workspace.layout.panels.explorer.visible ? `${workspace.layout.panels.explorer.width ?? 240}px` : null, "minmax(0, 1fr)"].filter(Boolean).join(" ")
@@ -961,9 +927,10 @@ export default function App({ vaultPort = defaultPort, runtimeLabel }: { vaultPo
   }
   async function createCommandNote() {
     const occupied = new Set(state.notes.map((note) => note.relativePath.toLocaleLowerCase()));
-    let path = "Notes/Untitled.md";
+    const prefix=state.folders.some(f=>f.relativePath==="Notes")?"Notes/":"";
+    let path = prefix+"Untitled.md";
     let suffix = 2;
-    while (occupied.has(path.toLocaleLowerCase())) path = `Notes/Untitled ${suffix++}.md`;
+    while (occupied.has(path.toLocaleLowerCase())) path = prefix+`Untitled ${suffix++}.md`;
     await controller.createNote(path);
     if (controller.getSnapshot().activePath === path) setNoteSessions((current) => openTab(current, path));
   }
@@ -1016,7 +983,12 @@ export default function App({ vaultPort = defaultPort, runtimeLabel }: { vaultPo
     .bind("search.openVaultSearch", { run: openSearch })
     .bind("navigation.quickSwitcher", { run: () => { setLauncher("quick"); setSettingsOpen(false); closeSearch(false); } })
     .bind("navigation.commandPalette", { run: () => { setLauncher("commands"); setSettingsOpen(false); closeSearch(false); } })
-    .bind("vault.switch", { run: () => {}, enabled: () => false })
+    .bind("daily.open",{run:()=>daily(dateKey())})
+    .bind("panel.Calendar",{run:()=>selectPanel("Calendar")})
+    .bind("panel.Tasks",{run:()=>selectPanel("Tasks")})
+    .bind("panel.Backlinks",{run:()=>selectPanel("Backlinks")})
+    .bind("graph.open",{run:()=>setGraph(true)})
+    .bind("vault.switch", { run: () => setChoosing(true), enabled: () => !!vaultPort.chooseVault })
     .bind("recovery.openTrash", { run: openTrashWorkspace })
     .bind("settings.open", { run: () => { setSettingsOpen(true); setLauncher(null); closeSearch(false); } });
 
@@ -1040,26 +1012,36 @@ export default function App({ vaultPort = defaultPort, runtimeLabel }: { vaultPo
   }, [commandBindings, launcher, registry, searchOpen, tabMenu]);
   return (
     <main className="app-shell" data-density={applicationSettings.appearance.density} data-reduced-motion={applicationSettings.appearance.reducedMotion}
-      data-theme={resolvedTheme} style={appearanceStyle}>
-      {!applicationSettings.advanced.safeMode && applicationSettings.advanced.customCss ? <style data-serein-custom-css>{applicationSettings.advanced.customCss}</style> : null}
+      data-theme={resolvedTheme==="paper"?"light":resolvedTheme} data-palette={resolvedTheme} data-ribbon={safeMode||!applicationSettings.navigation.hiddenRibbonItems.includes("ribbon")} style={appearanceStyle}>
+      {!safeMode && customCss && safeCss(customCss) ? <style data-serein-custom-css>{customCss}</style> : null}
+      {!safeMode && enabledSnippets.map(name=>snippets[name] && safeCss(snippets[name])?<style key={name}>{snippets[name]}</style>:null)}
+      {!safeMode && (customCss || enabledSnippets.length>0) && <button className="emergency" onClick={disableSnippets}>Safe mode</button>}
       {settingsWarning ? <div className="settings-warning" role="alert"><AlertTriangle />{settingsWarning}<button aria-label="Dismiss settings warning" onClick={() => setSettingsWarning(null)} type="button"><X /></button></div> : null}
       {settingsReady && !state.root && (applicationSettings.startup.behavior === "vault-chooser" && !startupOverride || state.saveState === "error") ? <section className="startup-recovery" aria-label="Vault recovery">
         <FolderInput aria-hidden="true" /><h1>{state.saveState === "error" ? "Vault unavailable" : "Choose a vault"}</h1>
-        <p>{state.saveState === "error" ? "Serein did not create a replacement. Select the vault again or open generated test data." : "Choose where Serein should begin. Real-vault access remains blocked during Phase 1 testing."}</p>
+        <p>{state.saveState === "error" ? "Serein did not create a replacement. Select the vault again or open generated test data." : "Choose where Serein should begin. Select a folder or create a sample vault."}</p>
         {applicationSettings.startup.lastVaultRoot ? <code>{applicationSettings.startup.lastVaultRoot}</code> : null}
         {state.error ? <span role="status">{state.error}</span> : null}
-        <button onClick={() => setStartupOverride(true)} type="button">Open generated test vault</button>
+        {vaultPort.chooseVault && <button onClick={()=>setChoosing(true)}>Open folder</button>}
+        <button onClick={() => {if(state.saveState==="error")void switchVault(null);else setStartupOverride(true)}} type="button">Open generated test vault</button>
       </section> : null}
-      <Ribbon activeView={activeView} settingsOpen={settingsOpen} searchOpen={searchOpen}
+      {choosing && <div className="vault-overlay"><section role="dialog" aria-label="Open folder" className="vault-picker">
+        <h2>Open a Markdown folder</h2><p>Choose where Serein keeps its index, workspace, history and Trash. Your notes stay in place.</p>
+        <button disabled={busyOpening} onClick={()=>void switchVault(false)}>Keep data in Local AppData</button>
+        <button disabled={busyOpening} onClick={()=>void switchVault(true)}>Allow .serein in the selected folder</button>
+        <button disabled={busyOpening} onClick={()=>void switchVault(null)}>Create sample vault</button>
+        <button disabled={busyOpening} onClick={()=>setChoosing(false)}>Cancel</button>
+      </section></div>}
+      <Ribbon panel={panel} open={mode=>void registry.execute(mode==="Graph"?"graph.open":"panel."+mode,"ribbon")} onChoose={vaultPort.chooseVault?()=>setChoosing(true):undefined} activeView={activeView} settingsOpen={settingsOpen} searchOpen={searchOpen}
         hiddenItems={applicationSettings.navigation.hiddenRibbonItems}
-        onFiles={() => { setActiveView("notes"); closeSearch(false); }}
+        onFiles={() => { setPanel(null);setActiveView("notes"); closeSearch(false); }}
         onTrash={() => void registry.execute("recovery.openTrash", "ribbon")}
         onSearchToggle={() => { if (searchOpen) closeSearch(true); else void registry.execute("search.openVaultSearch", "ribbon"); }}
         onSettingsToggle={() => { if (settingsOpen) setSettingsOpen(false); else void registry.execute("settings.open", "ribbon"); setHistoryOpen(false); }} />
       <section className={cx("workspace", activeView === "trash" && "trash-view", activeView === "notes" && showContext && "context-open")} data-testid="workspace"
         data-layout={workspace.layout.activePresetId} aria-label={activePreset.name + " workspace"} style={{ gridTemplateColumns: workspaceColumns }}>
         {workspace.layout.panels.explorer.visible ? <aside className="navigation-rail">
-          <Explorer activePath={state.activePath} folders={state.folders} notes={state.notes}
+          <Explorer vaultName={vaultName} activePath={state.activePath} folders={state.folders} notes={state.notes}
             onCreateFolder={(path) => controller.createFolder(path)} onCreateNote={(path) => controller.createNote(path)}
             onMove={(from, to) => controller.moveEntry(from, to)} onOpen={(path) => openWorkspaceNote(path, { preview: true })}
             onPromote={promoteWorkspaceTab}
@@ -1067,9 +1049,9 @@ export default function App({ vaultPort = defaultPort, runtimeLabel }: { vaultPo
           {workspace.layout.panels.recentNotes.visible && !balanced ? <RecentNotes activePath={state.activePath} notes={state.notes} onOpen={(path) => openWorkspaceNote(path, { preview: true })} /> : null}
         </aside> : null}
         {workspace.layout.panels.noteList.visible && activeView === "notes" ? <NoteList activePath={state.activePath} notes={state.notes} onOpen={(path) => openWorkspaceNote(path, { preview: true })} /> : null}
-        {activeView === "trash" ? <TrashWorkspace activity={state.recoveryActivity} items={state.trashItems}
+        {activeView === "trash" ? <Suspense><TrashWorkspace activity={state.recoveryActivity} items={state.trashItems}
           onDelete={(items) => setPendingDeletion({ kind: "selected", items })} onEmpty={() => setPendingDeletion({ kind: "all" })}
-          onRefresh={() => controller.refreshTrash()} onRestore={(ids, policy) => controller.restoreTrash(ids, policy)} /> : <section className={cx("editor-workspace", !applicationSettings.editor.toolbarVisible && "toolbar-hidden")}>
+          onRefresh={() => controller.refreshTrash()} onRestore={(ids, policy) => controller.restoreTrash(ids, policy)} /></Suspense> : <section className={cx("editor-workspace", !applicationSettings.editor.toolbarVisible && "toolbar-hidden")}>
           <header className="workspace-header"><div className="tab-groups">
             <TabStrip group={noteSessions.groups.primary} sessions={noteSessions.sessions} activePath={noteSessions.activeGroupId === "primary" ? state.activePath : null}
               onActivate={(groupId, path) => void activateWorkspaceTab(groupId, path)} onClose={(groupId, path) => void registry.execute("note.close", "menu", { groupId, path })}
@@ -1080,9 +1062,9 @@ export default function App({ vaultPort = defaultPort, runtimeLabel }: { vaultPo
               onContext={(event, groupId, path) => { event.preventDefault(); setTabMenu({ x: event.clientX, y: event.clientY, groupId, path }); }}
               onPromote={promoteWorkspaceTab} onReorder={(groupId, path, index) => setNoteSessions((current) => reorderTab(current, groupId, path, index))} /> : null}
           </div></header>
-          {applicationSettings.editor.toolbarVisible ? <div className="editor-toolbar"><div className="breadcrumbs"><span>Synthetic Vault</span><ChevronRight />
+          {applicationSettings.editor.toolbarVisible ? <div className="editor-toolbar"><div className="breadcrumbs"><span>{vaultName}</span><ChevronRight />
             <span>{parentPath(state.activePath)}</span><ChevronRight /><strong>{noteTitle(state.activePath)}</strong></div>
-            <div className="editor-actions"><span className="demo-badge">{badge}</span>
+            <div className="editor-actions">{badge&&<span className="demo-badge">{badge}</span>}
               <button className="history-trigger" disabled={!state.document} onClick={() => void openHistory()} type="button"><History />History</button>
               {balanced ? <button className="context-toggle" aria-label={contextOpen ? "Hide note context" : "Show note context"}
                 aria-pressed={contextOpen} onClick={() => setContextOpen((open) => !open)} type="button">
@@ -1101,10 +1083,10 @@ export default function App({ vaultPort = defaultPort, runtimeLabel }: { vaultPo
             content={noteSessions.groups.primary.activeTabId === state.activePath ? state.content : editorCache.current.content(noteSessions.groups.primary.activeTabId ?? "")}
             onActivate={() => { const path = noteSessions.groups.primary.activeTabId; if (path) void activateWorkspaceTab("primary", path); }} /> : null}
           <div className={cx("document-stage", "mode-" + editorMode)}>
-            {state.saveState === "loading" ? <div className="workspace-loading" role="status">Opening generated synthetic vault…</div> : null}
+            {state.saveState === "loading" ? <div className="workspace-loading" role="status">Opening vault…</div> : null}
             {!state.document && state.saveState !== "loading" ? <div className="workspace-loading">Create a Markdown note to begin.</div> : null}
             {state.document && showSource ? <section className="source-pane" aria-label="Editor pane">
-              <MarkdownEditor sessionKey={state.activePath ?? "no-note"} sessionCache={editorCache.current} value={state.content}
+              <Suspense fallback={<div className="workspace-loading">Loading editor…</div>}><MarkdownEditor paths={paths} onWiki={follow} sessionKey={state.activePath ?? "no-note"} sessionCache={editorCache.current} value={state.content}
                 wordWrap={applicationSettings.editor.wordWrap} spellcheck={applicationSettings.editor.spellcheck}
                 showLineNumbers={applicationSettings.editor.lineNumbers} tabWidth={applicationSettings.editor.tabWidth}
                 onChange={(value) => { if (state.activePath) promoteWorkspaceTab(state.activePath); controller.updateContent(value); }}
@@ -1112,8 +1094,8 @@ export default function App({ vaultPort = defaultPort, runtimeLabel }: { vaultPo
                 onImportBytes={(name, type, bytes) => controller.importAttachmentBytes(name, type, bytes)}
                 onImportPath={(path) => controller.importAttachmentPath(path)}
                 onRollbackAttachment={(attachment) => controller.rollbackAttachment(attachment)}
-                onAttachmentError={(message) => controller.reportAttachmentError(message)} /></section> : null}
-            {state.document && showPreview && state.root && state.activePath ? <RenderedPreview markdown={state.content}
+                onAttachmentError={(message) => controller.reportAttachmentError(message)} /></Suspense></section> : null}
+            {state.document && showPreview && state.root && state.activePath ? <RenderedPreview onLink={follow} markdown={state.content}
               notePath={state.activePath} port={vaultPort} root={state.root} /> : null}
           </div>
           {noteSessions.groups.secondary.tabIds.length > 0 && noteSessions.activeGroupId === "primary" ? <InactiveEditorGroup
@@ -1136,11 +1118,18 @@ export default function App({ vaultPort = defaultPort, runtimeLabel }: { vaultPo
             {state.lastTrash ? <button onClick={() => void controller.restoreLastTrash()} type="button"><RotateCcw />Undo trash</button> : null}
             {state.attachmentActivity.phase !== "idle" ? <span className={cx("attachment-activity", "phase-" + state.attachmentActivity.phase)}>
               <Paperclip />{state.attachmentActivity.message}</span> : null}
+            {!nativeRuntime&&!runtimeLabel&&banner&&<div className="demo-notice">Web Demo (in-browser) · <a href="https://github.com/NotKaede-11/serein-desktop/releases" target="_blank" rel="noreferrer">Download Windows App</a>
+              <button onClick={()=>{if(window.confirm("Reset the in-memory sample notes and appearance?")){localStorage.removeItem("serein.demo.settings");localStorage.removeItem("serein.demo.snippets");location.reload()}}}>Reset demo</button>
+              <button aria-label="Dismiss demo banner" onClick={()=>setBanner(false)}>×</button></div>}
           </footer>
         </section>}
-        {activeView === "notes" && showContext ? <FileDetails activePath={state.activePath} note={activeEntry} root={state.root} /> : null}
+        {activeView === "notes" && panel && state.root?<Suspense><NotebookPanel active={state.activePath??""} edges={edges} notes={state.notes} root={state.root} folder={dailyFolder} mode={panel} close={()=>setPanel(null)} port={vaultPort} data={data}
+          toggle={async(path,task,rev)=>{try{await controller.toggleTask(path,task,rev)}catch(e){setSettingsWarning(String(e))}finally{refresh(i=>i+1)}}}
+          daily={daily} link={follow} open={path=>void openWorkspaceNote(path)}/></Suspense>:activeView==="notes" && showContext ? <FileDetails words={state.content.trim().split(/\s+/).filter(Boolean).length} tasks={(state.content.match(/^\s*[-*+] \[ \] /gm)??[]).length} links={()=>selectPanel("Backlinks")} activePath={state.activePath} note={activeEntry} root={state.root} /> : null}
       </section>
-      {settingsOpen ? <SettingsDialog activePresetId={workspace.layout.activePresetId} applicationSettings={applicationSettings}
+      <Suspense>
+      {graph&&<Graph edges={edges} paths={paths} active={state.activePath} close={()=>setGraph(false)} open={path=>{setGraph(false);setActiveView("notes");void openWorkspaceNote(path)}}/>}
+      {settingsOpen ? <SettingsDialog snippets={snippets} activePresetId={workspace.layout.activePresetId} applicationSettings={applicationSettings}
         attachmentIssues={state.attachmentIssues} attachmentSettings={state.attachmentSettings} attachments={state.attachments}
         debounceMs={debounceMs} previewTabsEnabled={noteSessions.previewTabsEnabled} commandBindings={commandBindings}
         groupSplitRatio={groupSplitRatio} layoutPanels={workspace.layout.panels}
@@ -1168,6 +1157,7 @@ export default function App({ vaultPort = defaultPort, runtimeLabel }: { vaultPo
         isCommandEnabled={(commandId) => registry.isEnabled(commandId)} onClose={() => setLauncher(null)}
         onCommand={(commandId) => { setLauncher(null); void registry.execute(commandId, "palette"); }}
         onNote={(path) => { setLauncher(null); void openWorkspaceNote(path, { preview: true }); }} /> : null}
+      </Suspense>
       {tabMenu ? <div className="tab-context-menu" role="menu" style={{ left: tabMenu.x, top: tabMenu.y }}>
         <button onClick={() => { void registry.execute("note.pin", "context", tabMenu); setTabMenu(null); }} role="menuitem" type="button">
           <Pin />{noteSessions.sessions[tabMenu.path]?.pinned ? "Unpin tab" : "Pin tab"}</button>

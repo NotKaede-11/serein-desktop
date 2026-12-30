@@ -17,7 +17,6 @@ use walkdir::WalkDir;
 use crate::vault::{
     atomic_replace, portable_path, temporary_sibling, validate_relative_entry_path,
     validate_relative_note_path, PreservedSaveOutcome, SaveOutcome, VaultEngine, VaultError,
-    INTERNAL_DIR,
 };
 
 const DEFAULT_SNAPSHOT_INTERVAL_MINUTES: u64 = 15;
@@ -180,8 +179,9 @@ pub struct RecoveryStore {
 
 impl RecoveryStore {
     pub fn open(vault: VaultEngine) -> Result<Self, RecoveryError> {
-        fs::create_dir_all(vault.root().join(INTERNAL_DIR).join("backups"))?;
-        fs::create_dir_all(vault.root().join(INTERNAL_DIR).join("trash"))?;
+        vault.check_tree()?;
+        fs::create_dir_all(vault.data().join("backups"))?;
+        fs::create_dir_all(vault.data().join("trash"))?;
         let store = Self { vault };
         store.reconcile_trash_transients()?;
         Ok(store)
@@ -322,14 +322,15 @@ impl RecoveryStore {
                 &temporary.join("original-path.txt"),
                 item.original_path.as_bytes(),
             )?;
-            fs::rename(&source, &payload)?;
+            move_payload(&source, &payload)?;
             if let Err(error) = fs::rename(&temporary, &final_group) {
-                let _ = fs::rename(&payload, &source);
+                let _ = move_payload(&payload, &source);
                 return Err(error.into());
             }
             Ok(item)
         })();
-        if temporary.exists() {
+        // A failed rollback must leave the payload for transient reconciliation.
+        if temporary.exists() && matches!(payload.try_exists(), Ok(false)) {
             let _ = fs::remove_dir_all(temporary);
         }
         result
@@ -385,7 +386,7 @@ impl RecoveryStore {
             let payload = temporary
                 .join("payload")
                 .join(validate_relative_entry_path(&item.original_path)?);
-            let result = fs::rename(&payload, &destination);
+            let result = move_payload(&payload, &destination);
             if let Err(error) = result {
                 let _ = fs::rename(&temporary, &final_group);
                 return Err(error.into());
@@ -557,15 +558,19 @@ impl RecoveryStore {
         let outcome = self
             .vault
             .save_note(note_path, content, expected_revision)?;
+        let backup = self
+            .backups_root()
+            .join(snapshot.id)
+            .join("content")
+            .join(validate_relative_note_path(note_path)?);
+        // Vault-local paths stay portable. External snapshots may be on another drive.
+        let backup_path = match backup.strip_prefix(self.vault.root()) {
+            Ok(relative) => portable_path(relative),
+            Err(_) => backup.to_string_lossy().into_owned(),
+        };
         Ok(PreservedSaveOutcome {
             outcome,
-            backup_path: portable_path(
-                &PathBuf::from(INTERNAL_DIR)
-                    .join("backups")
-                    .join(snapshot.id)
-                    .join("content")
-                    .join(validate_relative_note_path(note_path)?),
-            ),
+            backup_path,
         })
     }
 
@@ -934,18 +939,15 @@ impl RecoveryStore {
     }
 
     fn backups_root(&self) -> PathBuf {
-        self.vault.root().join(INTERNAL_DIR).join("backups")
+        self.vault.data().join("backups")
     }
 
     fn settings_path(&self) -> PathBuf {
-        self.vault
-            .root()
-            .join(INTERNAL_DIR)
-            .join("recovery-settings.json")
+        self.vault.data().join("recovery-settings.json")
     }
 
     fn trash_root(&self) -> PathBuf {
-        self.vault.root().join(INTERNAL_DIR).join("trash")
+        self.vault.data().join("trash")
     }
 }
 
@@ -1020,6 +1022,105 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), RecoveryError> {
     Ok(())
 }
 
+// Windows rename is atomic on one volume. A cross-volume transfer must publish
+// a complete verified copy before removing any source data.
+fn move_payload(source: &Path, destination: &Path) -> std::io::Result<()> {
+    if destination.try_exists()? {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    match crate::vault::rename_new(source, destination) {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::CrossesDevices
+                || (cfg!(windows) && error.raw_os_error() == Some(17)) =>
+        {
+            copy_payload(source, destination)
+        }
+        result => result,
+    }
+}
+
+fn payload_files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Option<blake3::Hash>>> {
+    let mut entries = BTreeMap::new();
+    for item in WalkDir::new(root)
+        .follow_root_links(false)
+        .follow_links(false)
+    {
+        let entry = item?;
+        if crate::vault::is_link(entry.path())? {
+            return Err(std::io::Error::other("Recovery cannot move linked paths"));
+        }
+        let hash = if entry.file_type().is_dir() {
+            None
+        } else if entry.file_type().is_file() {
+            let mut hasher = blake3::Hasher::new();
+            std::io::copy(&mut fs::File::open(entry.path())?, &mut hasher)?;
+            Some(hasher.finalize())
+        } else {
+            return Err(std::io::Error::other("Unsupported recovery entry"));
+        };
+        let relative = entry
+            .path()
+            .strip_prefix(root)
+            .map_err(std::io::Error::other)?;
+        entries.insert(relative.to_owned(), hash);
+    }
+    Ok(entries)
+}
+
+fn copy_payload(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let entries = payload_files(source)?;
+    let parent = destination
+        .parent()
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".serein-tmp-")
+        .tempdir_in(parent)?;
+    let staging = temporary.path().join("payload");
+    let child = |root: &Path, path: &Path| {
+        if path.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(path)
+        }
+    };
+    for (path, hash) in &entries {
+        let target = child(&staging, path);
+        if hash.is_some() {
+            let mut input = fs::File::open(child(source, path))?;
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)?;
+            std::io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
+        } else {
+            fs::create_dir(target)?;
+        }
+    }
+    if entries != payload_files(&staging)? || entries != payload_files(source)? {
+        return Err(std::io::Error::other(
+            "Source changed during recovery transfer",
+        ));
+    }
+    if destination.try_exists()? {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    crate::vault::rename_new(&staging, destination)?;
+    // Only remove known entries. A new file created during a move must survive.
+    for (path, hash) in entries.iter().rev() {
+        let original = child(source, path);
+        if hash.is_some() {
+            if payload_files(&original)?.get(Path::new("")) != Some(hash) {
+                return Err(std::io::Error::other("Source changed before removal"));
+            }
+            fs::remove_file(original)?;
+        } else {
+            fs::remove_dir(original)?;
+        }
+    }
+    Ok(())
+}
+
 fn directory_size(path: &Path) -> Result<u64, RecoveryError> {
     let mut bytes = 0_u64;
     for entry in WalkDir::new(path).follow_links(false) {
@@ -1030,6 +1131,9 @@ fn directory_size(path: &Path) -> Result<u64, RecoveryError> {
                     .unwrap_or_else(|| std::io::Error::other("unable to inspect recovery storage")),
             )
         })?;
+        if crate::vault::is_link(entry.path())? {
+            return Err(RecoveryError::NotFound);
+        }
         if entry.file_type().is_file() {
             let metadata =
                 entry.metadata().map_err(|error| {
@@ -1041,4 +1145,30 @@ fn directory_size(path: &Path) -> Result<u64, RecoveryError> {
         }
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn cross_volume_fallback_checks_file_and_directory_content_and_collisions() {
+        let base = tempfile::tempdir().unwrap();
+        let from = base.path().join("source");
+        let to = base.path().join("copy");
+        fs::create_dir_all(from.join("nested")).unwrap();
+        fs::write(from.join("nested/note.md"), b"a\r\nb").unwrap();
+        fs::write(from.join("image.png"), [0, 255, 1]).unwrap();
+        let expected = payload_files(&from).unwrap();
+        copy_payload(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(payload_files(&to).unwrap(), expected);
+        let note = to.join("nested/note.md");
+        let occupied = to.join("image.png");
+        assert!(copy_payload(&note, &occupied).is_err());
+        assert_eq!(fs::read(&occupied).unwrap(), [0, 255, 1]);
+        copy_payload(&note, &from).unwrap();
+        assert_eq!(fs::read(&from).unwrap(), b"a\r\nb");
+        assert!(!note.exists());
+    }
 }
